@@ -6,6 +6,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { error as logError } from '@/lib/logger';
+import { verifyMonitoringAccess } from '@/lib/auth/monitoring-auth';
 
 import {
   getActiveSnoozes,
@@ -18,6 +19,10 @@ import {
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     // @ts-ignore
     const db = typeof DB !== 'undefined' ? DB : null;
 
@@ -57,6 +62,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     const body = await request.json();
     const { alertConfigId, durationMinutes, reason, snoozedBy } = body as {
       alertConfigId: string;

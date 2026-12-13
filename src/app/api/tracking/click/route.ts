@@ -38,7 +38,27 @@ export async function GET(request: NextRequest): Promise<Response> {
     const url = new URL(request.url);
     const dealId = url.searchParams.get('deal_id');
     const refCode = url.searchParams.get('ref');
-    const redirectUrl = url.searchParams.get('redirect');
+    const rawRedirect = url.searchParams.get('redirect');
+    // SECURITY (audit 261213): the `redirect` param was passed straight into
+    // NextResponse.redirect, enabling open-redirect phishing (e.g.
+    // /api/tracking/click?deal_id=x&redirect=https://evil.example). Only
+    // same-origin relative paths are allowed; anything else falls back to the
+    // deal page.
+    let redirectUrl: string | null = null;
+    if (rawRedirect) {
+      try {
+        const parsed = new URL(rawRedirect, request.url);
+        if (
+          parsed.origin === url.origin &&
+          !parsed.pathname.startsWith('//') &&
+          !rawRedirect.trim().toLowerCase().startsWith('javascript:')
+        ) {
+          redirectUrl = parsed.pathname + parsed.search + parsed.hash;
+        }
+      } catch {
+        redirectUrl = null;
+      }
+    }
 
     // 1. Get database instance
     let DB: any;

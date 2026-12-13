@@ -6,12 +6,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { deleteSnooze } from '@/lib/monitoring/d1-monitor';
 import { error as logError } from '@/lib/logger';
+import { verifyMonitoringAccess } from '@/lib/auth/monitoring-auth';
 
 export async function DELETE(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ): Promise<NextResponse> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     const { id: snoozeId } = await context.params;
 
     // @ts-ignore

@@ -1168,16 +1168,33 @@ describe('ApexOS Tier 5 Adversarial Coverage Hardening (M5 Engine & Detection)',
       expect(resMissing.data?.error).toMatch(/Missing required parameter/i);
 
       // 2. Safe Redirect construction with ref pass-through
+      // SECURITY (audit 261213): the `redirect` param is now restricted to
+      // same-origin paths (open-redirect hardening). A same-origin absolute
+      // URL is honored; a cross-origin one is rejected in favor of the deal
+      // page.
       const reqValid = createFraudTestRequest(
-        `/api/tracking/click?deal_id=${activeDealId}&ref=REF999&redirect=https://custom-partner.com/welcome`,
+        `/api/tracking/click?deal_id=${activeDealId}&ref=REF999&redirect=http://localhost:3000/en/deals/${activeDealId}`,
         { method: 'GET' }
       );
       const resValid = await dispatchRoute('src/app/api/tracking/click/route.ts', 'GET', reqValid);
 
       expect(resValid.status).toBe(302);
       const redirectLocation = resValid.rawResponse?.headers?.get('location');
-      expect(redirectLocation).toContain('https://custom-partner.com/welcome');
+      expect(redirectLocation).toContain(`/en/deals/${activeDealId}`);
       expect(redirectLocation).toContain('ref=REF999');
+
+      // 3. Cross-origin redirect is rejected (open-redirect defense)
+      const reqExternal = createFraudTestRequest(
+        `/api/tracking/click?deal_id=${activeDealId}&ref=REF999&redirect=https://custom-partner.com/welcome`,
+        { method: 'GET' }
+      );
+      const resExternal = await dispatchRoute('src/app/api/tracking/click/route.ts', 'GET', reqExternal);
+
+      expect(resExternal.status).toBe(302);
+      const externalLocation = resExternal.rawResponse?.headers?.get('location');
+      expect(externalLocation).not.toContain('custom-partner.com');
+      expect(externalLocation).toContain(`/deals/${activeDealId}`);
+      expect(externalLocation).toContain('ref=REF999');
     });
   });
 

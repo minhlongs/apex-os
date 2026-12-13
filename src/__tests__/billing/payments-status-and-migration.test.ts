@@ -11,6 +11,7 @@ import Database from 'better-sqlite3';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/payments/status/route';
 import * as dbModule from '@/lib/db';
+import * as sessionHelper from '@/lib/auth/session-helper';
 
 // Mock logger to keep test output clean while capturing errors
 jest.mock('@/lib/logger', () => ({
@@ -19,6 +20,11 @@ jest.mock('@/lib/logger', () => ({
   error: jest.fn(),
   debug: jest.fn(),
 }));
+
+// SECURITY (audit 261213): payments/status now requires an authenticated
+// session and an owner/admin check. Tests authenticate as the payment owner
+// by default; the auth mocks are overridden per-scenario where needed.
+const OWNER_USER = { id: 'usr_owner_1', email: 'owner@test.dev' };
 
 describe('Empirical Challenger: Milestone M1 Stress Tests', () => {
   // ==========================================================================
@@ -41,6 +47,11 @@ describe('Empirical Challenger: Milestone M1 Stress Tests', () => {
                   if (query.includes('FROM payments WHERE payment_id = ?')) {
                     return boundId ? mockPaymentsTable.get(boundId) ?? null : null;
                   }
+                  if (query.includes('FROM profiles WHERE id = ?')) {
+                    // Default: the authenticated user is the payment owner's
+                    // admin (tests assert owner visibility).
+                    return { role: 'admin' };
+                  }
                   return null;
                 }),
               };
@@ -49,6 +60,7 @@ describe('Empirical Challenger: Milestone M1 Stress Tests', () => {
         }),
       };
       jest.spyOn(dbModule, 'getDB').mockReturnValue(mockDb);
+      jest.spyOn(sessionHelper, 'getAuthenticatedUser').mockResolvedValue(OWNER_USER);
     });
 
     afterEach(() => {

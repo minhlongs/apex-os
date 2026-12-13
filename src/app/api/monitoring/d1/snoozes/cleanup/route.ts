@@ -6,9 +6,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cleanupExpiredSnoozes } from '@/lib/monitoring/d1-monitor';
 import { error as logError } from '@/lib/logger';
+import { verifyMonitoringAccess } from '@/lib/auth/monitoring-auth';
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     // @ts-ignore
     const db = typeof DB !== 'undefined' ? DB : null;
 
