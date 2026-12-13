@@ -280,6 +280,18 @@ export class MockBillingDatabase {
       return { total: count, count };
     }
 
+    // SELECT tier_activations [WHERE payment_id = ?] — used by the IPN
+    // dedup check (audit 261213-wave2 review fix): a confirmed payment with
+    // no activation row must be reprocessed, not deduped.
+    if (upper.includes('FROM TIER_ACTIVATIONS')) {
+      if (upper.includes('PAYMENT_ID =') && params.length >= 1) {
+        const pid = String(params[0] ?? '');
+        const match = this.tierActivations.find((t) => t.payment_id === pid);
+        return match ? { ...match } : null;
+      }
+      return this.tierActivations.map((t) => ({ ...t }));
+    }
+
     return null;
   }
 
@@ -314,11 +326,6 @@ export class MockBillingDatabase {
     // SELECT deep_link_analytics
     if (upper.includes('FROM DEEP_LINK_ANALYTICS')) {
       return this.deepLinkAnalytics.map((a) => ({ ...a }));
-    }
-
-    // SELECT tier_activations
-    if (upper.includes('FROM TIER_ACTIVATIONS')) {
-      return this.tierActivations.map((t) => ({ ...t }));
     }
 
     // SELECT wallet_connections
@@ -427,14 +434,28 @@ export class MockBillingDatabase {
       return 0;
     }
 
-    // INSERT INTO tier_activations (id, user_id, payment_id, old_tier, new_tier, activated_by, created_at)
+    // INSERT INTO tier_activations — two variants:
+    // 1. Idempotent (IPN route, audit 261213-wave2 review fix):
+    //    INSERT ... SELECT ?,?,?,?,?,'ipn',datetime('now')
+    //    WHERE NOT EXISTS (SELECT 1 FROM tier_activations WHERE payment_id = ?)
+    //    params: [id, user_id, payment_id, old_tier, new_tier, payment_id]
+    //    Returns changes=0 when an activation row for payment_id exists.
+    // 2. Legacy VALUES form: params [id, user_id, payment_id, old_tier, new_tier, activated_by]
     if (upper.includes('INSERT INTO TIER_ACTIVATIONS')) {
       const id = String(params[0] ?? crypto.randomUUID());
       const userId = String(params[1] ?? '');
       const paymentId = params[2] ? String(params[2]) : null;
       const oldTier = params[3] ? String(params[3]) : null;
       const newTier = String(params[4] ?? 'BASIC');
-      const activatedBy = String(params[5] ?? 'ipn');
+
+      if (upper.includes('WHERE NOT EXISTS')) {
+        const exists = this.tierActivations.some((t) => t.payment_id === paymentId);
+        if (exists) return 0;
+      }
+
+      const activatedBy = upper.includes('WHERE NOT EXISTS')
+        ? 'ipn'
+        : String(params[5] ?? 'ipn');
       const createdAt = new Date().toISOString();
 
       this.tierActivations.push({

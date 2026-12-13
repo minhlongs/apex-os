@@ -328,4 +328,41 @@ describe('Legacy NOWPayments IPN durable idempotency (audit 261213-wave2)', () =
       .get('ipn-replay-1') as { status: string };
     expect(row.status).toBe('confirmed');
   });
+
+  it('reprocesses a confirmed payment whose tier activation never completed', async () => {
+    // Simulate the wave-2 regression window: the durable claim committed
+    // status='confirmed' but the tier-activation batch failed, leaving the
+    // payment confirmed with NO tier_activations row. The next delivery must
+    // complete the upgrade instead of deduping a paid customer away.
+    sqlite
+      .prepare(
+        `INSERT INTO payments (id, payment_id, status, user_id, plan, amount, currency)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run('pay-row-2', 'ipn-replay-2', 'confirmed', 'usr-ipn-replay-1', 'premium', 29, 'USDT');
+
+    const payload = {
+      payment_id: 'ipn-replay-2',
+      payment_status: 'confirmed',
+      price_amount: 29,
+      price_currency: 'USD',
+      plan: 'PREMIUM',
+    };
+
+    const res = await ipnPost(buildIpnRequest(payload));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { processed?: boolean; deduped?: boolean };
+    expect(body.processed).toBe(true);
+    expect(body.deduped).toBeUndefined();
+
+    const activations = sqlite
+      .prepare(`SELECT COUNT(*) AS n FROM tier_activations WHERE payment_id = ?`)
+      .get('ipn-replay-2') as { n: number };
+    expect(activations.n).toBe(1);
+
+    // A subsequent replay now dedupes normally (activation row exists).
+    const replay = await ipnPost(buildIpnRequest(payload));
+    const replayBody = (await replay.json()) as { processed?: boolean; deduped?: boolean };
+    expect(replayBody.deduped).toBe(true);
+  });
 });

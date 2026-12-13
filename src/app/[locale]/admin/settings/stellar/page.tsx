@@ -33,14 +33,22 @@ export default async function AdminStellarSettingsPage({
 
   // Verify admin role (canonical guard; audit 261213-wave2). The page runs
   // inside a request context, so next/headers is available here.
+  //
+  // The guard chain (requireAdmin -> requireAdminRole -> getAuthenticatedUser)
+  // only reads `request.headers`, so a minimal Request-shaped object carrying
+  // the incoming headers is sufficient. A bare `ReadonlyHeaders` cast is NOT:
+  // `getAuthenticatedUser` checks `request.headers` and would always see
+  // undefined, locking every admin out of this page (audit 261213-wave2
+  // review finding, fixed here).
   const requestHeaders = await headers();
-  const admin = await requireAdmin(requestHeaders as unknown as Request);
+  const requestLike = { headers: requestHeaders } as unknown as Request;
+  const admin = await requireAdmin(requestLike);
   if (!admin) {
     redirect(`/${locale}/login?redirect=/${locale}/admin/settings/stellar`);
   }
 
   // Fetch settings and health
-  const settingsResult = await getStellarSettings(requestHeaders as unknown as Request);
+  const settingsResult = await getStellarSettings(requestLike);
   const usdcInfo = await getUSDCInfo(settingsResult.config.network);
 
   const messages = await getMessages({ locale });

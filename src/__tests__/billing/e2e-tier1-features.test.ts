@@ -520,6 +520,19 @@ describe('Tier 1: Feature Coverage', () => {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       });
+      // Audit 261213-wave2 review fix: a confirmed payment is only deduped
+      // when its tier activation completed. Seed the activation row so this
+      // is a true duplicate (a confirmed payment WITHOUT an activation row
+      // is deliberately reprocessed to avoid stranding the customer).
+      mockBillingDB.tierActivations.push({
+        id: 'audit-6002',
+        user_id: DEFAULT_USER.id,
+        payment_id: '6002',
+        old_tier: 'BASIC',
+        new_tier: 'PREMIUM',
+        activated_by: 'ipn',
+        created_at: new Date().toISOString(),
+      });
 
       const payload = {
         payment_id: '6002',
