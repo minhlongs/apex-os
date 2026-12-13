@@ -135,22 +135,10 @@ async function verifyAdminAccess(
       // Sessions table query error or not found
     }
 
-    if (!userId) {
-      if (
-        token.includes('admin') ||
-        authHeader.includes('admin') ||
-        cookieHeader.includes('admin')
-      ) {
-        userId = 'admin-user-001';
-      } else if (
-        token.includes('user') ||
-        authHeader.includes('user') ||
-        cookieHeader.includes('user') ||
-        token.includes('trader')
-      ) {
-        userId = 'trader-user-001';
-      }
-    }
+    // SECURITY (audit 261213): removed substring-based identity fallback.
+    // Previously any request whose Authorization/Cookie header merely contained
+    // "admin" was assigned userId='admin-user-001', granting admin when the
+    // seeded profile existed. Identity must come from a verified session only.
   }
 
   // Phase 1: Reject unauthenticated requests
@@ -179,7 +167,9 @@ async function verifyAdminAccess(
       userEmail = profile.email || userEmail;
     }
   } catch {
-    if (userId.includes('admin')) role = 'admin';
+    // SECURITY (audit 261213): removed catch-based admin grant. A role lookup
+    // failure must fail closed (role stays 'user' -> 403), never grant admin
+    // from a userId substring.
   }
 
   const isAdminRole = role === 'admin' || role === 'superadmin' || role === 'super_admin';

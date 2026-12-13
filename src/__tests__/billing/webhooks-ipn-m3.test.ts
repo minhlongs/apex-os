@@ -295,6 +295,18 @@ describe('M3 Webhook IPN Handler (POST /api/webhooks/ipn)', () => {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       });
+      // The wave-2 dedup contract (audit 261213-wave2 review fix): a confirmed
+      // payment dedupes ONLY when its tier activation completed. Seed the
+      // activation row so this test exercises the true-replay path.
+      mockBillingDB.tierActivations.push({
+        id: 'audit-existing-02',
+        user_id: DEFAULT_USER.id,
+        payment_id: 'ipn-f4-02',
+        old_tier: 'BASIC',
+        new_tier: 'PREMIUM',
+        activated_by: 'ipn',
+        created_at: new Date().toISOString(),
+      });
 
       const payload = {
         payment_id: 'ipn-f4-02',
@@ -332,6 +344,16 @@ describe('M3 Webhook IPN Handler (POST /api/webhooks/ipn)', () => {
         confirmed_at: new Date().toISOString(),
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
+      });
+      // Seed the completed activation so the replay dedupes (wave-2 contract).
+      mockBillingDB.tierActivations.push({
+        id: 'audit-existing-03',
+        user_id: DEFAULT_USER.id,
+        payment_id: 'ipn-f4-03',
+        old_tier: 'BASIC',
+        new_tier: 'ENTERPRISE',
+        activated_by: 'ipn',
+        created_at: new Date().toISOString(),
       });
 
       const payload = {
@@ -409,6 +431,17 @@ describe('M3 Webhook IPN Handler (POST /api/webhooks/ipn)', () => {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       });
+      // Seed the completed activation so the late waiting callback dedupes
+      // (wave-2 contract: confirmed + activation present => deduped).
+      mockBillingDB.tierActivations.push({
+        id: 'audit-existing-05',
+        user_id: DEFAULT_USER.id,
+        payment_id: 'ipn-f4-05',
+        old_tier: 'BASIC',
+        new_tier: 'MASTER',
+        activated_by: 'ipn',
+        created_at: new Date().toISOString(),
+      });
 
       const payload = {
         payment_id: 'ipn-f4-05',
@@ -443,6 +476,17 @@ describe('M3 Webhook IPN Handler (POST /api/webhooks/ipn)', () => {
         confirmed_at: new Date().toISOString(),
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
+      });
+      // Seed the completed activation so the late confirming callback dedupes
+      // (wave-2 contract: confirmed + activation present => deduped).
+      mockBillingDB.tierActivations.push({
+        id: 'audit-existing-06',
+        user_id: DEFAULT_USER.id,
+        payment_id: 'ipn-f4-06',
+        old_tier: 'BASIC',
+        new_tier: 'PREMIUM',
+        activated_by: 'ipn',
+        created_at: new Date().toISOString(),
       });
 
       const payload = {

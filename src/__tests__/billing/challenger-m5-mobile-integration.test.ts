@@ -66,6 +66,7 @@ async function callRoute(handler: (req: any) => Promise<any>, req: any) {
     processed: data?.processed,
     registered: data?.registered,
     disconnected: data?.disconnected,
+    timelocked: data?.timelocked,
   };
 }
 
@@ -78,8 +79,13 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
     const validSolAddress = '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R';
     const validStellarAddress = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
 
-    describe('1.1 Ethereum Address Boundaries (/^0x[0-9a-fA-F]{40}$/)', () => {
-      it('ETH-BOUND-01: accepts lowercase, uppercase, and mixed-case hex addresses', async () => {
+    // Audit 261213-wave2: the wallet route now rejects non-Phase1 chains
+    // (ethereum, solana, etc.) with 400 before address validation. Only
+    // stellar, arbitrum, and base proceed to the 48h timelock. The address
+    // boundary tests below verify that non-Phase1 chains are rejected at the
+    // chain gate, regardless of address format validity.
+    describe('1.1 Ethereum Address Boundaries (non-Phase1 chain rejected)', () => {
+      it('ETH-BOUND-01: rejects valid Ethereum addresses (non-Phase1 chain)', async () => {
         const addresses = [
           '0x' + 'a'.repeat(40),
           '0x' + 'A'.repeat(40),
@@ -93,13 +99,12 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
             user: DEFAULT_USER,
           });
           const res = await callRoute(walletRoute.POST, req);
-          expect(res.status).toBe(200);
-          expect(res.success).toBe(true);
-          expect(res.data.data.wallet_address).toBe(addr);
+          expect(res.status).toBe(400);
+          expect(res.error).toMatch(/unsupported payout network/i);
         }
       });
 
-      it('ETH-BOUND-02: rejects uppercase 0X prefix strictly', async () => {
+      it('ETH-BOUND-02: rejects uppercase 0X prefix (non-Phase1 chain)', async () => {
         const upperPrefix = '0X' + 'a'.repeat(40);
         const req = createTestRequest('/api/profile/wallet', {
           method: 'POST',
@@ -108,10 +113,10 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
         });
         const res = await callRoute(walletRoute.POST, req);
         expect(res.status).toBe(400);
-        expect(res.error).toMatch(/format/i);
+        expect(res.error).toMatch(/unsupported payout network/i);
       });
 
-      it('ETH-BOUND-03: rejects length off-by-one (39 hex characters total 41, 41 hex characters total 43)', async () => {
+      it('ETH-BOUND-03: rejects length off-by-one (non-Phase1 chain)', async () => {
         const tooShort = '0x' + 'a'.repeat(39);
         const tooLong = '0x' + 'a'.repeat(41);
 
@@ -123,11 +128,11 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
           });
           const res = await callRoute(walletRoute.POST, req);
           expect(res.status).toBe(400);
-          expect(res.error).toMatch(/format/i);
+          expect(res.error).toMatch(/unsupported payout network/i);
         }
       });
 
-      it('ETH-BOUND-04: rejects non-hex characters in hex payload', async () => {
+      it('ETH-BOUND-04: rejects non-hex characters (non-Phase1 chain)', async () => {
         const nonHexChars = ['g', 'z', 'K', '!', '@', '#', '$', '%', '^', '&', '*', ' '];
         for (const ch of nonHexChars) {
           const badAddr = '0x' + 'a'.repeat(39) + ch;
@@ -142,11 +147,10 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
       });
     });
 
-    describe('1.2 Solana Address Boundaries (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/)', () => {
-      it('SOL-BOUND-01: strictly rejects forbidden Base58 characters (0, O, I, l)', async () => {
+    describe('1.2 Solana Address Boundaries (non-Phase1 chain rejected)', () => {
+      it('SOL-BOUND-01: rejects forbidden Base58 characters (non-Phase1 chain)', async () => {
         const forbiddenChars = ['0', 'O', 'I', 'l'];
         for (const ch of forbiddenChars) {
-          // 43 char address with forbidden character at position 10
           const badAddr = '4k3Dyjzvzp' + ch + 'MZWUXbBCjEvwSkkk59S5iCNLY3QrkX6';
           expect(badAddr.length).toBe(42);
           const req = createTestRequest('/api/profile/wallet', {
@@ -156,14 +160,12 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
           });
           const res = await callRoute(walletRoute.POST, req);
           expect(res.status).toBe(400);
-          expect(res.error).toMatch(/format/i);
+          expect(res.error).toMatch(/unsupported payout network/i);
         }
       });
 
-      it('SOL-BOUND-02: accepts exact lower bound of 32 characters and upper bound of 44 characters', async () => {
-        // 32-char all valid Base58
+      it('SOL-BOUND-02: rejects valid-length Solana addresses (non-Phase1 chain)', async () => {
         const minLenAddr = '1'.repeat(32);
-        // 44-char all valid Base58
         const maxLenAddr = 'z'.repeat(44);
 
         for (const validSol of [minLenAddr, maxLenAddr]) {
@@ -173,12 +175,12 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
             user: DEFAULT_USER,
           });
           const res = await callRoute(walletRoute.POST, req);
-          expect(res.status).toBe(200);
-          expect(res.data.data.wallet_address).toBe(validSol);
+          expect(res.status).toBe(400);
+          expect(res.error).toMatch(/unsupported payout network/i);
         }
       });
 
-      it('SOL-BOUND-03: rejects length off-by-one (31 chars and 45 chars)', async () => {
+      it('SOL-BOUND-03: rejects length off-by-one (non-Phase1 chain)', async () => {
         const tooShort = '1'.repeat(31);
         const tooLong = '1'.repeat(45);
 
@@ -244,63 +246,62 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
     });
 
     describe('1.4 Chain Switching, Inspection & Idempotent Disconnection', () => {
-      it('CHAIN-01: allows sequential switching across Ethereum -> Solana -> Stellar', async () => {
-        // Step 1: Bind ETH
+      // Audit 261213-wave2: only Phase 1 payout chains (stellar, arbitrum, base)
+      // are accepted. Ethereum and Solana are rejected at the chain gate.
+      // Stellar proceeds to the 48h timelock (202), not immediate binding.
+      it('CHAIN-01: rejects non-Phase1 chains and accepts Stellar via timelock', async () => {
+        // Step 1: Ethereum rejected (non-Phase1)
         const req1 = createTestRequest('/api/profile/wallet', {
           method: 'POST',
           body: { wallet_address: validEthAddress, preferred_chain: 'ethereum' },
           user: DEFAULT_USER,
         });
         const res1 = await callRoute(walletRoute.POST, req1);
-        expect(res1.status).toBe(200);
-        expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.preferred_chain).toBe('ethereum');
+        expect(res1.status).toBe(400);
+        expect(res1.error).toMatch(/unsupported payout network/i);
 
-        // Step 2: Switch to SOL
+        // Step 2: Solana rejected (non-Phase1)
         const req2 = createTestRequest('/api/profile/wallet', {
           method: 'POST',
           body: { wallet_address: validSolAddress, preferred_chain: 'solana' },
           user: DEFAULT_USER,
         });
         const res2 = await callRoute(walletRoute.POST, req2);
-        expect(res2.status).toBe(200);
-        expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.preferred_chain).toBe('solana');
-        expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.wallet_address).toBe(validSolAddress);
+        expect(res2.status).toBe(400);
+        expect(res2.error).toMatch(/unsupported payout network/i);
 
-        // Step 3: Switch to Stellar
+        // Step 3: Stellar accepted via 48h timelock (202)
         const req3 = createTestRequest('/api/profile/wallet', {
           method: 'POST',
           body: { wallet_address: validStellarAddress, preferred_chain: 'stellar' },
           user: DEFAULT_USER,
         });
         const res3 = await callRoute(walletRoute.POST, req3);
-        expect(res3.status).toBe(200);
-        expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.preferred_chain).toBe('stellar');
-        expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.wallet_address).toBe(validStellarAddress);
+        expect(res3.status).toBe(202);
+        expect(res3.success).toBe(true);
+        expect(res3.timelocked).toBe(true);
 
-        // Step 4: GET wallet inspect
+        // Step 4: GET wallet inspect -- wallet not yet bound (timelock pending)
         const reqGet = createTestRequest('/api/profile/wallet', {
           method: 'GET',
           user: DEFAULT_USER,
         });
         const resGet = await callRoute(walletRoute.GET, reqGet);
         expect(resGet.status).toBe(200);
-        expect(resGet.data.data.wallet_address).toBe(validStellarAddress);
-        expect(resGet.data.data.preferred_chain).toBe('stellar');
 
-        // Step 5: DELETE unbind wallet
+        // Step 5: DELETE unbind wallet -- now refused (409) to prevent
+        // timelock bypass; unbinding goes through the timelock lifecycle.
         const reqDel1 = createTestRequest('/api/profile/wallet', {
           method: 'DELETE',
           user: DEFAULT_USER,
         });
         const resDel1 = await callRoute(walletRoute.DELETE, reqDel1);
-        expect(resDel1.status).toBe(200);
-        expect(resDel1.disconnected).toBe(true);
-        expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.wallet_address).toBeFalsy();
+        expect(resDel1.status).toBe(409);
+        expect(resDel1.error).toMatch(/timelock/i);
 
-        // Step 6: Repeated DELETE is idempotent
+        // Step 6: Repeated DELETE is also refused (idempotent 409)
         const resDel2 = await callRoute(walletRoute.DELETE, reqDel1);
-        expect(resDel2.status).toBe(200);
-        expect(resDel2.disconnected).toBe(true);
+        expect(resDel2.status).toBe(409);
       });
 
       it('CHAIN-02: rejects unsupported chains (bitcoin, avalanche, polygon) with 400', async () => {
@@ -313,7 +314,7 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
           });
           const res = await callRoute(walletRoute.POST, req);
           expect(res.status).toBe(400);
-          expect(res.error).toMatch(/unsupported blockchain network/i);
+          expect(res.error).toMatch(/unsupported payout network/i);
         }
       });
 
@@ -744,16 +745,18 @@ describe('Tier 5 Adversarial Coverage Hardening: Mobile Endpoints & Integration'
       expect(resPush.status).toBe(200);
       expect(mockBillingDB.deviceTokens.get(apnsToken)?.user_id).toBe(DEFAULT_USER.id);
 
-      // 3. User connects Solana wallet for payments
-      const solAddress = '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R';
+      // 3. User connects Stellar wallet for payments (Phase 1 payout chain,
+      // routed through the 48h timelock -- returns 202, not immediate binding)
+      const stellarAddress = 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
       const reqWallet = createTestRequest('/api/profile/wallet', {
         method: 'POST',
-        body: { wallet_address: solAddress, preferred_chain: 'solana' },
+        body: { wallet_address: stellarAddress, preferred_chain: 'stellar' },
         user: DEFAULT_USER,
       });
       const resWallet = await callRoute(walletRoute.POST, reqWallet);
-      expect(resWallet.status).toBe(200);
-      expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.wallet_address).toBe(solAddress);
+      expect(resWallet.status).toBe(202);
+      expect(resWallet.success).toBe(true);
+      expect(resWallet.timelocked).toBe(true);
 
       // 4. User navigates to billing receipt via deep link (authenticated telemetry)
       const reqTelemetry2 = createTestRequest('/api/profile/deep-link-analytics', {

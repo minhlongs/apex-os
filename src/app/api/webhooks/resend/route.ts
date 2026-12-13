@@ -36,8 +36,13 @@ async function verifySvixSignature(payload: string, headers: Headers, secret: st
 
   if (!svixTimestamp || !svixSignature) return false;
 
-  const timestampAge = Date.now() / 1000 - parseInt(svixTimestamp, 10);
-  if (timestampAge > 300) return false;
+  const ts = parseInt(svixTimestamp, 10);
+  if (!Number.isFinite(ts)) return false;
+  const timestampAge = Date.now() / 1000 - ts;
+  // SECURITY (audit 261213): reject future timestamps too — the previous
+  // check only bounded the past, so a captured signature stayed valid forever
+  // when replayed with a future svix-timestamp.
+  if (timestampAge > 300 || timestampAge < -300) return false;
 
   const expectedSig = await svixSign(secret, svixTimestamp, payload);
   const signatures = svixSignature.split(',').map(s => s.trim());
@@ -103,11 +108,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const body = await request.text();
   const webhookSecret = process.env.RESEND_WEBHOOK_SECRET;
 
-  if (webhookSecret) {
-    const valid = await verifySvixSignature(body, request.headers, webhookSecret);
-    if (!valid) {
-      return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
-    }
+  // SECURITY (audit 261213): fail closed — an unset secret must not leave the
+  // endpoint open to forged email-event injection.
+  if (!webhookSecret) {
+    return NextResponse.json(
+      { error: 'Webhook signing is not configured' },
+      { status: 503 }
+    );
+  }
+
+  const valid = await verifySvixSignature(body, request.headers, webhookSecret);
+  if (!valid) {
+    return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
   }
 
   let parsed: z.infer<typeof ResendEventSchema>;

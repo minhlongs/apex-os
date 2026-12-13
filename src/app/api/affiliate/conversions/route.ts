@@ -4,7 +4,7 @@
  *
  * Caching:
  * - Per-user per-query KV cache with 15s TTL (data changes frequently)
- * - Cache-Control: public, s-maxage=15, stale-while-revalidate=5
+ * - Cache-Control: private, no-store (SECURITY audit 261213-wave1: was public s-maxage; authed data must not be CDN-cacheable)
  * - Invalidated on: conversion status change
  */
 
@@ -86,7 +86,7 @@ export async function GET(request: NextRequest): Promise<Response> {
         const queryTime = Date.now() - startTime;
         return NextResponse.json(cached, {
           headers: {
-            'Cache-Control': 'public, s-maxage=15, stale-while-revalidate=5',
+            'Cache-Control': 'private, no-store',
             'X-Cache': 'HIT',
             'X-Cache-Query-Time': String(queryTime),
             'Vary': 'Accept, Accept-Encoding, Cookie',
@@ -175,7 +175,7 @@ export async function GET(request: NextRequest): Promise<Response> {
 
     return NextResponse.json(responseData, {
       headers: {
-        'Cache-Control': 'public, s-maxage=15, stale-while-revalidate=5',
+        'Cache-Control': 'private, no-store',
         'X-Cache': 'MISS',
         'X-Cache-Query-Time': String(totalTime),
         'X-DB-Query-Time': String(DB_TIME),

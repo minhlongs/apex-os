@@ -22,7 +22,7 @@
  * ---------
  * - HMAC signature verification (required)
  * - Timestamp validation (5-minute window)
- * - Replay protection (KV-backed, 24h TTL)
+ * - Replay protection (durable D1 nonce claims, fail-closed; KV marker is best-effort)
  * - Structured error responses with error codes
  *
  * PROCESSING FLOW:
@@ -53,7 +53,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyBinanceSignature, verifyBybitSignature, verifyOkxSignature, verifyKuCoinSignature, WebhookCrypto, DEFAULT_TIMESTAMP_WINDOW_MS } from '@/lib/webhooks/crypto';
 import { parseWebhookPayload } from '@/lib/webhooks/parsers';
-import { isWebhookReplay, markWebhookProcessed, REPLAY_PROTECTION_TTL } from '@/lib/webhooks/replay-protection';
+import { claimWebhookNonce, releaseWebhookNonce, markWebhookProcessed, REPLAY_PROTECTION_TTL } from '@/lib/webhooks/replay-protection';
 import { invalidateAffiliateCache } from '@/lib/cache/cache-invalidation';
 import { track } from '@/lib/analytics-http';
 import { extractIpAddress, withRateLimit } from '@/lib/ratelimit/middleware';
@@ -252,13 +252,19 @@ export const POST = withRateLimit(async (request: NextRequest): Promise<Response
     return NextResponse.json(WebhookErrorResponses.databaseError('Database not initialized', requestId), { status: 500 });
   }
 
+  // Set once the durable replay nonce is claimed, so a processing failure can
+  // release it and let the exchange's retry reprocess the trade.
+  let claimedNonceKey: string | null = null;
+  // Hoisted so the catch block can release the nonce for the detected exchange.
+  let exchange: Exchange | null = null;
+
   try {
     // Read the raw bytes first: a Request body is a single-use stream, so reading
     // .json() before .text() consumes it and leaves HMAC verification over ''.
     const rawBody = await request.text();
     const headers: Record<string, string> = {};
     request.headers.forEach((value, key) => { headers[key.toLowerCase()] = value; });
-    const exchange = detectExchange(headers);
+    exchange = detectExchange(headers);
     if (!exchange) {
       return NextResponse.json(WebhookErrorResponses.unsupportedExchange('unknown', requestId), { status: getHttpStatusCode(WebhookErrorCode.UNSUPPORTED_EXCHANGE) });
     }
@@ -325,11 +331,16 @@ export const POST = withRateLimit(async (request: NextRequest): Promise<Response
       return strictGuardRes;
     }
 
-    const isReplay = await isWebhookReplay(exchange, trade.orderId, trade.symbol);
-    if (isReplay) {
+    // Durable replay gate (audit 261213-wave2): atomic D1 nonce claim,
+    // fail-closed when the claim cannot be proven. The KV marker written
+    // after processing remains a best-effort secondary signal only.
+    const nonceKey = `${trade.symbol}:${trade.orderId}`;
+    const nonceClaimed = await claimWebhookNonce(db, exchange, nonceKey);
+    if (!nonceClaimed) {
       logWarn(`[Webhook] Replay attack detected: ${exchange} order ${trade.orderId} for ${trade.symbol}`);
       return NextResponse.json(WebhookErrorResponses.potentialReplayAttack(requestId), { status: getHttpStatusCode(WebhookErrorCode.POTENTIAL_REPLAY_ATTACK) });
     }
+    claimedNonceKey = nonceKey;
 
     const deal = await findDeal(db, exchange, trade.symbol);
     if (!deal) {
@@ -432,6 +443,11 @@ if (click?.affiliate_id && commission.total !== null) {
 
  return NextResponse.json({ success: true, conversionId, earningsIds, message: 'Trade recorded and earnings calculated' }, { status: 200 });
   } catch (error) {
+    // Release the durable nonce so the exchange's retry can reprocess a trade
+    // whose processing failed before (or during) the conversion write.
+    if (claimedNonceKey && exchange) {
+      await releaseWebhookNonce(db, exchange, claimedNonceKey);
+    }
     logError('[Webhook] Processing error:', error);
     return NextResponse.json(WebhookErrorResponses.processingError(error instanceof Error ? error.message : String(error), `req_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`), { status: 500 });
   }
@@ -449,7 +465,7 @@ export async function GET(): Promise<Response> {
     security: {
       signatureVerification: true,
       timestampValidation: { enabled: true, windowSeconds: DEFAULT_TIMESTAMP_WINDOW_MS / 1000 },
-      replayProtection: { enabled: true, ttlSeconds: REPLAY_PROTECTION_TTL, method: 'kv' },
+      replayProtection: { enabled: true, ttlSeconds: REPLAY_PROTECTION_TTL, method: 'd1-durable+kv-best-effort', failClosed: true },
       structuredErrors: true,
     },
   });

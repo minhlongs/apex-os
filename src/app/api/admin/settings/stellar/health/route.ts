@@ -9,17 +9,18 @@ import {
   isValidStellarAccountId,
   sanitizeStellarDiagnosticError,
 } from '@/lib/payouts/stellar-service';
-import { getStellarSettings, requireAdmin } from '@/lib/admin/stellar-actions';
+import { getStellarSettings } from '@/lib/admin/stellar-actions';
+import { requireAdminRole } from '@/lib/auth-guard';
 import { error as logError } from '@/lib/logger';
 
 export async function GET(request: NextRequest) {
   try {
-    const isAdmin = await requireAdmin();
-    if (!isAdmin) {
-      return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 403 });
+    const admin = await requireAdminRole(request);
+    if (!admin.authorized) {
+      return admin.response;
     }
 
-    const { config } = await getStellarSettings();
+    const { config } = await getStellarSettings(request);
 
     // Read-only Turnkey HSM hot-wallet public key boundary:
     // NEVER read or fall back to raw STELLAR_SECRET_KEY in Worker health checks.

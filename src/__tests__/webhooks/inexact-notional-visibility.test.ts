@@ -48,11 +48,13 @@ function installDbStub(): void {
         const normalized = sql.replace(/\s+/g, ' ').trim().toLowerCase();
 
         // Rate limiter, replay protection, and the processed-marker write.
+        // The durable nonce claim (webhook_replay_nonces) is fail-closed and
+        // requires meta.changes === 1 to prove the claim was recorded.
         if (normalized.includes('webhook_rate') || normalized.includes('replay')) {
           return {
             first: async () => null,
             all: async () => ({ results: [] }),
-            run: async () => ({ success: true }),
+            run: async () => ({ success: true, meta: { changes: 1 } }),
           };
         }
         // The active deal, whose cashback percentage drives the commission.

@@ -6,6 +6,8 @@
 'use server'
 
 import { revalidatePath } from 'next/cache'
+import type { NextRequest } from 'next/server'
+import { requireAdminRole } from '@/lib/auth-guard'
 import { error as logError } from '@/lib/logger'
 import {
   StellarService,
@@ -100,41 +102,13 @@ function getKV(): KVNamespace | undefined {
   return (globalThis as unknown as { KV?: KVNamespace }).KV
 }
 
-// Helper to check if user is admin
-export async function requireAdmin(): Promise<boolean> {
-  const { createAuth } = await import('@/lib/auth/auth-factory')
-
-  const { headers: getHeaders, cookies } = await import('next/headers')
-  const readonlyHeaders = await getHeaders()
-  const cookieStore = await cookies()
-
-  const headers = new Headers()
-  readonlyHeaders.forEach((value, key) => headers.append(key, value))
-
-  const cookiesObj: Record<string, string> = {}
-  const allCookies = cookieStore.getAll()
-  for (const cookie of allCookies) {
-    cookiesObj[cookie.name] = cookie.value
-  }
-
-  type AuthFactoryDb = Parameters<typeof import('@/lib/auth/auth-factory').createAuth>[0]['DB']
-  const db = (globalThis as unknown as { DB: AuthFactoryDb }).DB
-  const sessionResult = await createAuth({ DB: db }).api.getSession({
-    headers,
-    cookies: cookiesObj,
-  })
-
-  if (!sessionResult?.user) {
-    return false
-  }
-
-  const userId = (sessionResult.user as { id: string }).id
-  const profile = await db
-    .prepare('SELECT role FROM profiles WHERE id = ?')
-    .bind(userId)
-    .first<{ role: string }>()
-
-  return !!(profile && profile.role === 'admin')
+// Helper to check if user is admin (canonical guard; audit 261213-wave2).
+// The previous next/headers-only implementation could not resolve
+// bearer-token sessions and only accepted the literal 'admin' role.
+// `request` is required: server actions pass the incoming request headers.
+export async function requireAdmin(request: Request): Promise<boolean> {
+  const result = await requireAdminRole(request as NextRequest)
+  return result.authorized
 }
 
 /**
@@ -152,7 +126,7 @@ export interface StellarConfig {
 /**
  * GET Stellar configuration from KV (with health status)
  */
-export async function getStellarSettings(): Promise<{
+export async function getStellarSettings(request: Request): Promise<{
   config: StellarConfig
   health: {
     horizonConnected: boolean
@@ -161,7 +135,7 @@ export async function getStellarSettings(): Promise<{
     errors: string[]
   } | null
 }> {
-  const isAdmin = await requireAdmin()
+  const isAdmin = await requireAdmin(request)
   if (!isAdmin) {
     return {
       config: getDefaultConfig(),
@@ -260,9 +234,10 @@ function getDefaultConfig(): StellarConfig {
  * Note: Secret key is handled via environment variables, not stored in KV
  */
 export async function updateStellarConfig(
+  request: Request,
   updates: Partial<Pick<StellarConfig, 'network' | 'horizonUrl'>>
 ): Promise<{ success: boolean; error?: string }> {
-  const isAdmin = await requireAdmin()
+  const isAdmin = await requireAdmin(request)
   if (!isAdmin) {
     return { success: false, error: 'Unauthorized - admin access required' }
   }
@@ -319,7 +294,7 @@ export async function updateStellarConfig(
 /**
  * Test Stellar connection with current configuration
  */
-export async function testStellarConnection(): Promise<{
+export async function testStellarConnection(request: Request): Promise<{
   success: boolean
   network: string
   horizonConnected: boolean
@@ -328,7 +303,7 @@ export async function testStellarConnection(): Promise<{
   senderBalanceXLM: number
   error?: string
 }> {
-  const isAdmin = await requireAdmin()
+  const isAdmin = await requireAdmin(request)
   if (!isAdmin) {
     return {
       success: false,
@@ -342,7 +317,7 @@ export async function testStellarConnection(): Promise<{
   }
 
   try {
-    const { config } = await getStellarSettings()
+    const { config } = await getStellarSettings(request)
 
     const rawCandidate =
       process.env.TURNKEY_STELLAR_HOT_WALLET_ADDRESS?.trim() ||

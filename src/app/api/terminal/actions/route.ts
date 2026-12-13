@@ -7,12 +7,21 @@ import {
 import { sanctionsScreeningService } from '@/lib/compliance/sanctions-service';
 import { WebhookCrypto, sha256Hash } from '@/lib/webhooks/crypto';
 import type { SupportedPayoutChain } from '@/lib/payouts/types';
+import { isProductionOrStagingRuntime } from '@/lib/auth/runtime-env';
 
 const FX_RATE_VND_PER_USDC = 25400;
 const SEPAY_SETTLEMENT_FEE_RATE = 0.01;
 const AI_MAX_SLIPPAGE_GUARD_BPS = 15.0;
 
 export async function POST(request: NextRequest) {
+  // SECURITY (audit 261213-wave1): demo sandbox actions (sanctions probes,
+  // webhook signing, arbitrage math) are not a production surface. Disabled
+  // on deployed staging/production so the endpoint cannot be used as an
+  // unauthenticated oracle or write amplifier.
+  if (isProductionOrStagingRuntime()) {
+    return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
+  }
+
   let body: Record<string, unknown>;
   try {
     const parsed = await request.json();
@@ -56,10 +65,20 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === 'verify_webhook_hmac') {
+      // SECURITY (audit 261213): this action previously accepted a caller-
+      // supplied `secret` (defaulting to a hardcoded value) and returned the
+      // computed HMAC — turning the endpoint into an HMAC oracle for any
+      // secret an admin might paste in. The secret must come from the server
+      // environment only, and the computed signature is never returned.
+      const secret = process.env.TERMINAL_HMAC_SECRET;
+      if (!secret) {
+        return NextResponse.json(
+          { ok: false, error: 'TERMINAL_HMAC_SECRET not configured on server' },
+          { status: 503 }
+        );
+      }
       const payload = String(body.payload ?? '{}');
-      const secret = String(body.secret ?? 'apex_os_webhook_secret_key_2026');
-      const computedSignature = await WebhookCrypto.computeSignature(payload, secret);
-      const providedSignature = String(body.signature ?? computedSignature);
+      const providedSignature = String(body.signature ?? '');
       const isValid = await WebhookCrypto.verifyHmacSha256(
         payload,
         providedSignature,
@@ -72,7 +91,6 @@ export async function POST(request: NextRequest) {
           ok: true,
           action,
           isValid,
-          computedSignature,
           payloadDigest,
         },
         { status: isValid ? 200 : 401 }

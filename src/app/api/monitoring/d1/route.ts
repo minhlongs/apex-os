@@ -16,6 +16,7 @@ import {
 } from '@/lib/monitoring/d1-monitor';
 import type { D1MetricsHistoryRow, D1SlowQueryRow } from '@/types/d1';
 import { error as logError } from '@/lib/logger';
+import { verifyMonitoringAccess } from '@/lib/auth/monitoring-auth';
 
 // ============================================================================
 // Types
@@ -53,6 +54,10 @@ interface MonitoringResponse {
 
 export async function GET(request: NextRequest): Promise<NextResponse<MonitoringResponse>> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response as NextResponse<MonitoringResponse>;
+
     // @ts-ignore - D1 binding from wrangler.toml
     const db = typeof DB !== 'undefined' ? DB : null;
 
@@ -147,6 +152,10 @@ export async function GET(request: NextRequest): Promise<NextResponse<Monitoring
 
 export async function POST(request: NextRequest): Promise<NextResponse<MonitoringResponse>> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response as NextResponse<MonitoringResponse>;
+
     const body = await request.json();
     const { action, alertId } = body as { action?: 'acknowledge' | 'resolve'; alertId?: string };
 

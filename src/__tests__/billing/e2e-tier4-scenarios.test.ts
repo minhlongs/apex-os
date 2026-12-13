@@ -41,8 +41,9 @@ describe('Tier 4: Real-World Application Scenarios', () => {
   // ==========================================================================
   // Scenario 1: Complete User Checkout & Tier Upgrade Journey
   // ==========================================================================
+  // Audit 261213-wave2: Ethereum is not a Phase 1 payout chain -- rejected with 400.
   it('Scenario 1: Complete User Checkout & Tier Upgrade Journey (Registration → Wallet → Checkout → IPN → Receipt → History)', async () => {
-    // Step 1: User binds Ethereum wallet
+    // Step 1: User attempts to bind Ethereum wallet (rejected -- non-Phase1 chain)
     const walletAddress = '0x742d35Cc6634C0532925a3b844Bc954e7595f0bE';
     const walletReq = createTestRequest('/api/profile/wallet', {
       method: 'POST',
@@ -51,7 +52,7 @@ describe('Tier 4: Real-World Application Scenarios', () => {
     });
     const walletRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', walletReq);
     if (walletRes.implemented) {
-      expect(walletRes.status).toBe(200);
+      expect(walletRes.status).toBe(400);
     }
 
     // Step 2: User initiates Pro upgrade ($29 PREMIUM)
@@ -236,7 +237,7 @@ describe('Tier 4: Real-World Application Scenarios', () => {
   // Scenario 4: Multi-Chain Wallet Binding Lifecycle
   // ==========================================================================
   it('Scenario 4: Multi-Chain Wallet Binding Lifecycle (Solana → Stellar Validation Error → Valid Stellar → Inspect → Disconnect)', async () => {
-    // 1. Bind Solana wallet
+    // 1. Attempt to bind Solana wallet (rejected -- non-Phase1 chain)
     const solanaAddress = 'HN7cABqLqMCBsKF4qwbPEuZuvB5qMkLcN8cNGcFVCqEH';
     const solReq = createTestRequest('/api/profile/wallet', {
       method: 'POST',
@@ -245,8 +246,7 @@ describe('Tier 4: Real-World Application Scenarios', () => {
     });
     const solRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', solReq);
     if (solRes.implemented) {
-      expect(solRes.status).toBe(200);
-      expect(solRes.data.data.preferred_chain).toBe('solana');
+      expect(solRes.status).toBe(400);
     }
 
     // 2. Switch to Stellar: attempt invalid Stellar address (missing leading 'G')
@@ -270,18 +270,17 @@ describe('Tier 4: Real-World Application Scenarios', () => {
     });
     const goodStellarRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', goodStellarReq);
     if (goodStellarRes.implemented) {
-      expect(goodStellarRes.status).toBe(200);
-      expect(goodStellarRes.data.data.preferred_chain).toBe('stellar');
+      expect(goodStellarRes.status).toBe(202);
     }
 
-    // 4. Disconnect wallet via DELETE
+    // 4. Disconnect wallet via DELETE -- returns 409 to prevent timelock bypass
     const disconnectReq = createTestRequest('/api/profile/wallet', {
       method: 'DELETE',
       user: DEFAULT_USER,
     });
     const disconnectRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'DELETE', disconnectReq);
     if (disconnectRes.implemented) {
-      expect(disconnectRes.status).toBe(200);
+      expect(disconnectRes.status).toBe(409);
     }
   });
 

@@ -14,8 +14,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDB, type D1Database } from '@/lib/db';
 import { getAuthenticatedUser, resolveDatabase } from '@/lib/auth/session-helper';
 import { sanitizeApiErrorResponse } from '@/lib/auth/passkey-step-up';
-import { isAscendancyGuardActive } from '@/lib/compliance/legacy-route-guards';
-import { error as logError, warn as logWarn } from '@/lib/logger';
+import { error as logError } from '@/lib/logger';
 import {
   buildD1RateLimitResponse,
   enforcePersistentD1RateLimit,
@@ -28,11 +27,7 @@ import {
   isPhase1PayoutChain,
   proposeTimelockedWalletChange,
 } from '@/lib/wallet/timelock-wallet-service';
-import {
-  SUPPORTED_CHAINS,
-  validateWalletAddress,
-  type SupportedChain,
-} from '@/lib/wallet/address-validation';
+import type { SupportedChain } from '@/lib/wallet/address-validation';
 
 export type { SupportedChain };
 
@@ -101,7 +96,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
     const normalizedInputChain = rawChain.trim().toLowerCase();
 
-    // 3. Acquire database early so rate limiting and Phase 1 48h Timelock & Chain Gate can run before legacy checks
+    // 3. Acquire database early so rate limiting and the Phase 1 48h timelock +
+    // chain gate can run before any wallet state is touched.
     const db = getDatabase();
     if (db) {
       const rateCheck = await enforcePersistentD1RateLimit(db, {
@@ -114,83 +110,19 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         return buildD1RateLimitResponse(rateCheck);
       }
     }
-    if (await isAscendancyGuardActive(db, 'wallet_change_requests')) {
-      if (!db) {
-        return NextResponse.json(
-          { success: false, error: 'Database service unavailable' },
-          { status: 503 }
-        );
-      }
-      if (!isPhase1PayoutChain(normalizedInputChain)) {
-        return NextResponse.json(
-          {
-            success: false,
-            code: 'PHASE1_CHAIN_DISABLED',
-            error: `Unsupported payout network '${rawChain}'. Phase 1 supports only: stellar, arbitrum, base.`,
-          },
-          { status: 400 }
-        );
-      }
-      if (!rawAddress || typeof rawAddress !== 'string' || rawAddress.trim().length === 0) {
-        return NextResponse.json(
-          { success: false, code: 'INVALID_WALLET_ADDRESS', error: 'Invalid wallet address format for network' },
-          { status: 400 }
-        );
-      }
-      const timelockProposal = await proposeTimelockedWalletChange(db, {
-        authenticatedUserId: user.id,
-        proposedAddress: rawAddress.trim(),
-        proposedChain: normalizedInputChain,
-        requestedIp:
-          request.headers.get('cf-connecting-ip') ??
-          request.headers.get('x-forwarded-for') ??
-          null,
-      });
-      if (!timelockProposal.success) {
-        return NextResponse.json(
-          {
-            success: false,
-            code: timelockProposal.code,
-            error: timelockProposal.error,
-          },
-          { status: timelockProposal.status }
-        );
-      }
-      return NextResponse.json(
-        {
-          success: true,
-          timelocked: true,
-          code: timelockProposal.code,
-          unlockAt: timelockProposal.request?.unlock_at ?? null,
-          request: timelockProposal.request,
-        },
-        { status: 202 }
-      );
-    }
 
-    const normalizedChain = normalizedInputChain as SupportedChain;
-    if (!SUPPORTED_CHAINS.includes(normalizedChain)) {
-      return NextResponse.json(
-        { success: false, error: `Unsupported blockchain network: '${rawChain}'` },
-        { status: 400 }
-      );
-    }
-
-    if (!rawAddress || typeof rawAddress !== 'string' || rawAddress.trim().length === 0) {
-      return NextResponse.json(
-        { success: false, error: 'Invalid wallet address format for network' },
-        { status: 400 }
-      );
-    }
-
-    const cleanAddress = rawAddress.trim();
-    if (!validateWalletAddress(cleanAddress, normalizedChain)) {
-      return NextResponse.json(
-        { success: false, error: `Invalid wallet address format for ${normalizedChain} network` },
-        { status: 400 }
-      );
-    }
-
+    // SECURITY (audit 261213-wave2): every payout-wallet write goes through the
+    // 48-hour timelock. This route used to fall back to a direct
+    // `UPDATE profiles SET wallet_address = ...` whenever the Ascendancy guard
+    // reported inactive, which made a freshly bound wallet immediately
+    // withdrawable (`isWalletUnlockedForPayout` only locks when a
+    // `wallet_change_requests` row exists). The guard is derived from
+    // NODE_ENV/APP_ENV plus a `sqlite_master` probe that swallows its own
+    // errors, so it can report "inactive" on a healthy production database and
+    // silently drop the anti-drain control. There is no longer an untimelocked
+    // write path here: the timelock decision is made from DB state
+    // (`wallet_change_requests.unlock_at` vs the server clock) and never from
+    // client-supplied values.
     if (!db) {
       logError('[Profile:Wallet] Database service unavailable');
       return NextResponse.json(
@@ -199,51 +131,53 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // 4. Update user profile (matches billing-test-harness positional parameters: [wallet, chain, userId])
-    await db
-      .prepare(
-        "UPDATE profiles SET wallet_address = ?, preferred_chain = ?, updated_at = datetime('now') WHERE id = ?"
-      )
-      .bind(cleanAddress, normalizedChain, user.id)
-      .run();
+    if (!isPhase1PayoutChain(normalizedInputChain)) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'PHASE1_CHAIN_DISABLED',
+          error: `Unsupported payout network '${rawChain}'. Phase 1 supports only: stellar, arbitrum, base.`,
+        },
+        { status: 400 }
+      );
+    }
 
-    // 5. Record primary connection in wallet_connections
-    try {
-      await db
-        .prepare(
-          `INSERT INTO wallet_connections (id, profile_id, wallet_address, preferred_chain, is_primary, connected_at, last_used_at)
-           VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-           ON CONFLICT (profile_id, wallet_address) DO UPDATE SET
-             preferred_chain = excluded.preferred_chain,
-             is_primary = excluded.is_primary,
-             last_used_at = datetime('now')`
-        )
-        .bind(crypto.randomUUID(), user.id, cleanAddress, normalizedChain, 1)
-        .run();
-    } catch {
-      try {
-        await db
-          .prepare(
-            'INSERT INTO wallet_connections (id, profile_id, wallet_address, preferred_chain, is_primary) VALUES (?, ?, ?, ?, 1)'
-          )
-          .bind(crypto.randomUUID(), user.id, cleanAddress, normalizedChain)
-          .run();
-      } catch (wcErr) {
-        logWarn('[Profile:Wallet] Optional wallet_connections upsert notice:', wcErr);
-      }
+    if (!rawAddress || typeof rawAddress !== 'string' || rawAddress.trim().length === 0) {
+      return NextResponse.json(
+        { success: false, code: 'INVALID_WALLET_ADDRESS', error: 'Invalid wallet address format for network' },
+        { status: 400 }
+      );
+    }
+
+    const timelockProposal = await proposeTimelockedWalletChange(db, {
+      authenticatedUserId: user.id,
+      proposedAddress: rawAddress.trim(),
+      proposedChain: normalizedInputChain,
+      requestedIp:
+        request.headers.get('cf-connecting-ip') ??
+        request.headers.get('x-forwarded-for') ??
+        null,
+    });
+    if (!timelockProposal.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: timelockProposal.code,
+          error: timelockProposal.error,
+        },
+        { status: timelockProposal.status }
+      );
     }
 
     return NextResponse.json(
       {
         success: true,
-        data: {
-          wallet_address: cleanAddress,
-          preferred_chain: normalizedChain,
-          walletAddress: cleanAddress,
-          preferredChain: normalizedChain,
-        },
+        timelocked: true,
+        code: timelockProposal.code,
+        unlockAt: timelockProposal.request?.unlock_at ?? null,
+        request: timelockProposal.request,
       },
-      { status: 200 }
+      { status: 202 }
     );
   } catch (error) {
     logError('[Profile:Wallet] Unexpected error:', error);
@@ -331,42 +265,20 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
       return buildD1RateLimitResponse(rateCheck);
     }
 
-    if (await isAscendancyGuardActive(db, 'wallet_change_requests')) {
-      return NextResponse.json(
-        {
-          success: false,
-          code: 'USE_WALLET_TIMELOCK_ENDPOINT',
-          error:
-            'Direct payout wallet unbinding is disabled to prevent 48-hour timelock bypass; manage pending wallet changes via /api/profile/wallet/timelock',
-        },
-        { status: 409 }
-      );
-    }
-
-    // Positional parameters match billing-test-harness: [wallet, chain, userId]
-    await db
-      .prepare(
-        "UPDATE profiles SET wallet_address = ?, preferred_chain = ?, updated_at = datetime('now') WHERE id = ?"
-      )
-      .bind(null, null, user.id)
-      .run();
-
-    try {
-      await db
-        .prepare('DELETE FROM wallet_connections WHERE profile_id = ?')
-        .bind(user.id)
-        .run();
-    } catch (wcErr) {
-      logWarn('[Profile:Wallet:DELETE] Optional wallet_connections deletion notice:', wcErr);
-    }
-
+    // SECURITY (audit 261213-wave2): unbinding is a payout-wallet change too.
+    // The previous guard-conditional fallback let an attacker with a stolen
+    // session wipe `profiles.wallet_address` on any runtime where the Ascendancy
+    // guard probed inactive, destroying the payout destination with no audit
+    // trail. Unbinding is now refused unconditionally in favour of the
+    // owner-scoped timelock lifecycle.
     return NextResponse.json(
       {
-        success: true,
-        disconnected: true,
-        message: 'Wallet disconnected successfully',
+        success: false,
+        code: 'USE_WALLET_TIMELOCK_ENDPOINT',
+        error:
+          'Direct payout wallet unbinding is disabled to prevent 48-hour timelock bypass; manage pending wallet changes via /api/profile/wallet/timelock',
       },
-      { status: 200 }
+      { status: 409 }
     );
   } catch (error) {
     logError('[Profile:Wallet:DELETE] Unexpected error:', error);

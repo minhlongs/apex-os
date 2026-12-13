@@ -9,6 +9,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDB } from '@/lib/db';
 import { error as logError } from '@/lib/logger';
+import { verifyMonitoringAccess } from '@/lib/auth/monitoring-auth';
+
+// SECURITY (audit 261213-wave1): whitelist of Core Web Vitals metric names.
+// POST previously inserted any caller-supplied string into D1 (storage
+// exhaustion) with unbounded array length (write amplification).
+const WEB_VITAL_NAMES = new Set(['CLS', 'FCP', 'FID', 'INP', 'LCP', 'TTFB']);
+const MAX_METRICS_PER_REQUEST = 20;
+const MAX_URL_LENGTH = 2048;
+const MAX_USER_AGENT_LENGTH = 512;
+const MAX_ID_LENGTH = 128;
 
 interface WebVitalMetric {
   name: string;
@@ -28,6 +38,44 @@ interface WebVitalMetric {
   userAgent: string;
 }
 
+/** Validate + sanitize one incoming metric. Returns null when invalid. */
+function sanitizeMetric(raw: unknown): WebVitalMetric | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const m = raw as Record<string, unknown>;
+
+  const name = typeof m.name === 'string' ? m.name.toUpperCase() : '';
+  if (!WEB_VITAL_NAMES.has(name)) return null;
+
+  const value = typeof m.value === 'number' && Number.isFinite(m.value) ? m.value : NaN;
+  if (!Number.isFinite(value)) return null;
+
+  const rating = m.rating === 'good' || m.rating === 'needs-improvement' || m.rating === 'poor'
+    ? m.rating
+    : null;
+  if (!rating) return null;
+
+  const delta = typeof m.delta === 'number' && Number.isFinite(m.delta) ? m.delta : 0;
+  const id = typeof m.id === 'string' ? m.id.slice(0, MAX_ID_LENGTH) : '';
+  if (!id) return null;
+
+  const navigationType =
+    typeof m.navigationType === 'string' ? m.navigationType.slice(0, 32) : null;
+  const url = typeof m.url === 'string' ? m.url.slice(0, MAX_URL_LENGTH) : '';
+  const userAgent = typeof m.userAgent === 'string' ? m.userAgent.slice(0, MAX_USER_AGENT_LENGTH) : '';
+
+  return {
+    name,
+    value,
+    rating,
+    delta,
+    id,
+    navigationType: navigationType ?? undefined,
+    timestamp: typeof m.timestamp === 'string' ? m.timestamp : new Date().toISOString(),
+    url,
+    userAgent,
+  };
+}
+
 /**
  * POST /api/analytics/web-vitals
  * Accepts Web Vitals metrics from client and stores them in D1
@@ -41,11 +89,31 @@ export const POST = async (request: NextRequest): Promise<Response> => {
 
   try {
     const body = await request.json();
-    const metrics: WebVitalMetric[] = Array.isArray(body) ? body : [body];
+    const rawMetrics: unknown[] = Array.isArray(body) ? body : [body];
+
+    if (rawMetrics.length === 0) {
+      return NextResponse.json(
+        { error: 'No metrics provided' },
+        { status: 400 }
+      );
+    }
+
+    // SECURITY (audit 261213-wave1): bound batch size and validate each
+    // metric against a strict whitelist before any D1 write.
+    if (rawMetrics.length > MAX_METRICS_PER_REQUEST) {
+      return NextResponse.json(
+        { error: `Too many metrics in one request (max ${MAX_METRICS_PER_REQUEST})` },
+        { status: 400 }
+      );
+    }
+
+    const metrics = rawMetrics
+      .map(sanitizeMetric)
+      .filter((m): m is WebVitalMetric => m !== null);
 
     if (metrics.length === 0) {
       return NextResponse.json(
-        { error: 'No metrics provided' },
+        { error: 'No valid metrics provided' },
         { status: 400 }
       );
     }
@@ -93,7 +161,6 @@ export const POST = async (request: NextRequest): Promise<Response> => {
       {
         received: metrics.length,
         stored,
-        errors: errors.length > 0 ? errors : undefined,
         queryTimeMs: queryTime
       },
       {
@@ -107,7 +174,6 @@ export const POST = async (request: NextRequest): Promise<Response> => {
     return NextResponse.json(
       {
         error: 'Failed to process metrics',
-        details: String(error),
       },
       { status: 500 }
     );
@@ -130,6 +196,11 @@ export const GET = async (request: NextRequest): Promise<Response> => {
   const startTime = Date.now();
 
   try {
+    // SECURITY (audit 261213-wave1): aggregated performance data is internal
+    // monitoring — restrict to admin session or CRON_SECRET.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     const url = new URL(request.url);
     const metricName = url.searchParams.get('metric');
     const startDate =

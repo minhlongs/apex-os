@@ -12,12 +12,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDB } from '@/lib/db';
 import { FraudStatsSummary, FraudReasonCode } from '@/types/fraud';
-import { verifyAdminAccess } from '@/lib/fraud/audit-logger';
+import { requireAdminRole } from '@/lib/auth-guard';
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminAccess(request);
-  if (auth.authorized === false) {
-    return auth.response;
+  const admin = await requireAdminRole(request);
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   const db = getDB();

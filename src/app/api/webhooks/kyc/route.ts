@@ -19,6 +19,7 @@ import {
 } from '@/lib/compliance/provider';
 import { releaseHeldPayouts } from '@/lib/compliance/auto-release-service';
 import { complianceAuditService } from '@/lib/compliance/audit-service';
+import { isProductionOrStagingRuntime } from '@/lib/auth/runtime-env';
 import * as logger from '@/lib/logger';
 
 function resolveDatabase(request?: Request): D1Database | null {
@@ -93,23 +94,26 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   // 1. Resolve webhook secret & enforce production security guard
-  const isProduction = process.env.NODE_ENV === 'production';
+  // SECURITY (audit 261213-wave1): use isProductionOrStagingRuntime so a
+  // staging deploy with non-production NODE_ENV cannot fall back to the
+  // hardcoded test secret.
+  const isDeployed = isProductionOrStagingRuntime();
   const configuredSecret =
     process.env.KYC_WEBHOOK_SECRET ||
     (request as any)?.env?.KYC_WEBHOOK_SECRET;
 
   if (
-    isProduction &&
+    isDeployed &&
     (!configuredSecret || configuredSecret === 'test_kyc_webhook_secret')
   ) {
-    logger.error('[KYC Webhook] Insecure or missing webhook secret in production');
+    logger.error('[KYC Webhook] Insecure or missing webhook secret in deployed runtime');
     return NextResponse.json(
       { error: 'Webhook secret is not configured' },
       { status: 500 }
     );
   }
 
-  const secret = configuredSecret || (isProduction ? '' : 'test_kyc_webhook_secret');
+  const secret = configuredSecret || (isDeployed ? '' : 'test_kyc_webhook_secret');
   if (!secret) {
     logger.error('[KYC Webhook] Webhook secret is not configured');
     return NextResponse.json(
@@ -167,7 +171,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   const isProdOrEnforced =
-    isProduction ||
+    isDeployed ||
     process.env.APP_ENV === 'production' ||
     process.env.ENFORCE_ASCENDANCY_GUARDS === 'true' ||
     kycDisabledByMigration;
@@ -204,12 +208,46 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
+  // 4b. Event freshness (audit 261213-wave2).
+  // Adapters stamp verifiedAt from the provider payload (or now when the
+  // payload carries no timestamp). A captured event older than the standard
+  // 5-minute webhook window -- or one claiming to come from the future --
+  // must not be able to flip KYC state, even with a valid signature.
+  const KYC_EVENT_WINDOW_MS = 5 * 60 * 1000;
+  const eventTimeMs = Date.parse(String(event.verifiedAt ?? ''));
+  if (Number.isNaN(eventTimeMs)) {
+    logger.warn(`[KYC Webhook] Rejected event with unparseable verifiedAt for user ${event.userId}`);
+    return NextResponse.json(
+      { success: false, error: 'Event timestamp is missing or malformed' },
+      { status: 400 }
+    );
+  }
+  const eventAgeMs = Date.now() - eventTimeMs;
+  if (eventAgeMs > KYC_EVENT_WINDOW_MS) {
+    logger.warn(
+      `[KYC Webhook] Rejected stale event for user ${event.userId} (age ${Math.round(eventAgeMs / 1000)}s > 300s window)`
+    );
+    return NextResponse.json(
+      { success: false, error: 'Event timestamp is outside the accepted window' },
+      { status: 400 }
+    );
+  }
+  if (-eventAgeMs > KYC_EVENT_WINDOW_MS) {
+    logger.warn(
+      `[KYC Webhook] Rejected event with future timestamp for user ${event.userId} (skew ${Math.round(-eventAgeMs / 1000)}s)`
+    );
+    return NextResponse.json(
+      { success: false, error: 'Event timestamp is in the future' },
+      { status: 400 }
+    );
+  }
+
   try {
     // 5. Query user profile for existence and idempotency check
     const existingProfile = await db
-      .prepare('SELECT id, kyc_status, kyc_tier FROM profiles WHERE id = ?')
+      .prepare('SELECT id, kyc_status, kyc_tier, kyc_verified_at FROM profiles WHERE id = ?')
       .bind(event.userId)
-      .first<{ id: string; kyc_status: string; kyc_tier: string }>();
+      .first<{ id: string; kyc_status: string; kyc_tier: string; kyc_verified_at: string | null }>();
 
     // Requirement 5: Profile Existence Validation
     if (!existingProfile) {
@@ -228,6 +266,34 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       return NextResponse.json(
         { success: true, status: event.status, deduped: true },
         { status: 200 }
+      );
+    }
+
+    // State-flip replay guard (audit 261213-wave2).
+    // Status-equality dedup alone cannot stop a replayed rejected/requires_action
+    // event from demoting an already-approved profile (rejected -> approved ->
+    // rejected each differ from current status). An approved profile may only be
+    // downgraded by an event that is genuinely newer than the approval itself.
+    if (
+      existingProfile.kyc_status === 'approved' &&
+      event.status !== 'approved'
+    ) {
+      const approvedAtMs = existingProfile.kyc_verified_at
+        ? Date.parse(`${existingProfile.kyc_verified_at.replace(' ', 'T')}Z`)
+        : NaN;
+      const isNewerThanApproval =
+        !Number.isNaN(approvedAtMs) && eventTimeMs > approvedAtMs;
+      if (!isNewerThanApproval) {
+        logger.warn(
+          `[KYC Webhook] Rejected state-flip replay: ${event.status} event for already-approved user ${event.userId}`
+        );
+        return NextResponse.json(
+          { success: false, error: 'Stale status event rejected for approved profile' },
+          { status: 409 }
+        );
+      }
+      logger.warn(
+        `[KYC Webhook] Approved user ${event.userId} downgraded to ${event.status} by a newer provider event`
       );
     }
 

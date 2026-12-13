@@ -22,8 +22,8 @@ import { getDB } from '@/lib/db';
 
 export async function GET(request: NextRequest) {
   const admin = await requireAdminRole(request);
-  if (!admin) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   const startTime = Date.now();
@@ -45,7 +45,7 @@ export async function GET(request: NextRequest) {
       const queryTime = Date.now() - startTime;
       return NextResponse.json(cached, {
         headers: {
-          'Cache-Control': 'public, s-maxage=120, stale-while-revalidate=60',
+          'Cache-Control': 'private, no-store',
           'X-Cache': 'HIT',
           'X-Cache-Query-Time': String(queryTime),
           Vary: 'Accept, Accept-Encoding',
@@ -99,7 +99,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(data, {
       headers: {
-        'Cache-Control': 'public, s-maxage=120, stale-while-revalidate=60',
+        'Cache-Control': 'private, no-store',
         'X-Cache': 'MISS',
         'X-Cache-Query-Time': String(totalTime),
         'X-Cache-TTL': '120',
@@ -108,7 +108,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     return NextResponse.json(
-      { error: 'Internal server error', details: String(error) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }

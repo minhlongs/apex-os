@@ -109,7 +109,18 @@ function isAuthorizedCronRequest(headers, cronSecret) {
   if (!cronSecret) {
     return false;
   }
-  return headers.get('authorization') === `Bearer ${cronSecret}`;
+  const provided = headers.get('authorization') ?? '';
+  const expected = `Bearer ${cronSecret}`;
+  // SECURITY (audit 261213-wave1): constant-time compare instead of `===`
+  // to avoid leaking the secret via response-timing analysis.
+  if (provided.length !== expected.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < provided.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 module.exports = {

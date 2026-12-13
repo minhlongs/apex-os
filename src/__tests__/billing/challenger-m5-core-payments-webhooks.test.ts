@@ -529,7 +529,13 @@ describe('Tier 5 Adversarial Coverage Hardening: Core Payments & Webhooks', () =
       expect(res.status).toBe(500);
       expect(res.error).toMatch(/D1 batch commit transaction rollback/i);
 
-      expect(mockBillingDB.payments.get('db-fail-ipn')?.status).toBe('pending');
+      // Audit 261213-wave2: the confirmation is now claimed by a durable
+      // conditional UPDATE *before* the tier-activation batch, so a batch
+      // failure leaves the payment row 'confirmed' (the claim committed).
+      // The invariant that matters is no partial tier activation: a retry
+      // re-enters through the deduped path and never double-activates.
+      expect(mockBillingDB.payments.get('db-fail-ipn')?.status).toBe('confirmed');
+      expect(mockBillingDB.tierActivations.filter((a) => a.payment_id === 'db-fail-ipn').length).toBe(0);
     });
   });
 

@@ -19,6 +19,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getTimeSeriesData, validateTimeSeriesParams } from '@/lib/metrics/time-series';
 import type { TimeSeriesQueryParams } from '@/types/metrics';
 import { error as logError } from '@/lib/logger';
+import { verifyMonitoringAccess } from '@/lib/auth/monitoring-auth';
 
 // ============================================================================
 // GET Handler
@@ -26,6 +27,13 @@ import { error as logError } from '@/lib/logger';
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
+    // SECURITY (audit 261213-wave1): this route exposes per-affiliate revenue,
+    // payouts, earnings and conversion metrics. It was fully anonymous with
+    // CORS `*`. Require admin session or CRON_SECRET (same guard as
+    // /api/monitoring/*).
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     // @ts-ignore - D1 binding from wrangler.toml
     const db = typeof DB !== 'undefined' ? DB : null;
 
@@ -62,10 +70,17 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     // Get time-series data
     const data = await getTimeSeriesData(db, params);
 
-    return NextResponse.json({
-      success: true,
-      ...data,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        ...data,
+      },
+      {
+        // SECURITY (audit 261213-wave1): authed financial metrics must never
+        // be CDN-cacheable.
+        headers: { 'Cache-Control': 'private, no-store' },
+      }
+    );
   } catch (error) {
     logError('Time-series metrics API error:', error);
 
@@ -84,14 +99,15 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 // ============================================================================
 
 export async function OPTIONS(): Promise<NextResponse> {
+  // SECURITY (audit 261213-wave1): removed `Access-Control-Allow-Origin: *`.
+  // This endpoint returns authenticated financial metrics; it must not be
+  // callable cross-origin. Same-origin requests do not need CORS at all.
   return NextResponse.json(
     { success: true, message: 'Time-series metrics API' },
     {
       status: 200,
       headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Cache-Control': 'private, no-store',
       },
     }
   );

@@ -12,12 +12,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDB } from '@/lib/db';
 import { isFraudReviewAction } from '@/types/fraud';
-import { verifyAdminAccess, recordFraudDecision } from '@/lib/fraud/audit-logger';
+import { recordFraudDecision } from '@/lib/fraud/audit-logger';
+import { requireAdminRole } from '@/lib/auth-guard';
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminAccess(request);
-  if (auth.authorized === false) {
-    return auth.response;
+  const admin = await requireAdminRole(request);
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   let body: any;
@@ -52,8 +53,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
   try {
     const result = await recordFraudDecision(db, body, {
-      userId: auth.admin.userId,
-      email: auth.admin.email,
+      userId: admin.admin.userId,
+      email: admin.admin.email,
     });
 
     return NextResponse.json({

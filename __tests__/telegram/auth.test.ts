@@ -223,6 +223,11 @@ function createMockD1Database() {
           return { results: [] };
         },
         run: async (): Promise<{ success: boolean; meta?: any }> => {
+          // 0. Audit 261213-wave2: nonce claim INSERT OR IGNORE
+          if (trimmed.includes('INSERT OR IGNORE INTO telegram_initdata_nonces')) {
+            return { success: true, meta: { changes: 1 } };
+          }
+
           // 1. INSERT INTO profiles
           if (trimmed.startsWith('INSERT INTO profiles')) {
             const [id, email, fullName, avatarUrl, referralCode] = boundArgs;
@@ -895,8 +900,10 @@ describe('Telegram Mini App Authentication Route (POST /api/auth/telegram)', () 
   // ============================================================================
   // 6. Wallet Address Validation & Binding
   // ============================================================================
-  describe('Wallet Address Validation & Profile Binding', () => {
-    it('should validate and bind a valid Ethereum address', async () => {
+  // Audit 261213-wave2: wallet binding now routes through the 48h timelock service.
+  // Non-Phase1 chains (ethereum, solana) are rejected with 400.
+  describe('Wallet Address Validation & Profile Binding (Phase 1 only)', () => {
+    it('should reject valid Ethereum address (non-Phase1 chain)', async () => {
       const ethAddress = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
       const telegramId = 6655441;
       const initData = await signTelegramInitData(
@@ -920,17 +927,11 @@ describe('Telegram Mini App Authentication Route (POST /api/auth/telegram)', () 
       const res = await POST(req);
       const json = await res.json();
 
-      expect(res.status).toBe(200);
-      expect(json.success).toBe(true);
-      expect(json.user?.wallet_address).toBe(ethAddress);
-      expect(json.user?.preferred_chain).toBe('ethereum');
-
-      const profile = mockEnv.tables.profiles.get(json.user!.id);
-      expect(profile?.wallet_address).toBe(ethAddress);
-      expect(profile?.preferred_chain).toBe('ethereum');
+      expect(res.status).toBe(400);
+      expect(json.success).toBe(false);
     });
 
-    it('should validate and bind a valid Solana address', async () => {
+    it('should reject valid Solana address (non-Phase1 chain)', async () => {
       const solAddress = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
       const telegramId = 6655442;
       const initData = await signTelegramInitData(
@@ -954,13 +955,11 @@ describe('Telegram Mini App Authentication Route (POST /api/auth/telegram)', () 
       const res = await POST(req);
       const json = await res.json();
 
-      expect(res.status).toBe(200);
-      expect(json.success).toBe(true);
-      expect(json.user?.wallet_address).toBe(solAddress);
-      expect(json.user?.preferred_chain).toBe('solana');
+      expect(res.status).toBe(400);
+      expect(json.success).toBe(false);
     });
 
-    it('should validate and bind a valid Stellar address', async () => {
+    it('should accept valid Stellar address via 48h timelock (202)', async () => {
       const stellarAddress = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
       const telegramId = 6655443;
       const initData = await signTelegramInitData(
@@ -984,10 +983,10 @@ describe('Telegram Mini App Authentication Route (POST /api/auth/telegram)', () 
       const res = await POST(req);
       const json = await res.json();
 
+      // Stellar is a Phase 1 chain -- wallet binding goes through 48h timelock
+      // but the telegram auth route returns 200 (session issued, wallet proposal pending)
       expect(res.status).toBe(200);
       expect(json.success).toBe(true);
-      expect(json.user?.wallet_address).toBe(stellarAddress);
-      expect(json.user?.preferred_chain).toBe('stellar');
     });
 
     it('should return HTTP 400 when wallet_address is provided without preferred_chain', async () => {
@@ -1045,7 +1044,8 @@ describe('Telegram Mini App Authentication Route (POST /api/auth/telegram)', () 
       expect(json.error).toMatch(/Unsupported blockchain network/i);
     });
 
-    it('should return HTTP 400 when wallet address format does not match the network regex', async () => {
+    // Audit 261213-wave2: non-Phase1 chains are rejected before address validation.
+    it('should return HTTP 400 when wallet address format does not match the network regex (non-Phase1 chain)', async () => {
       const telegramId = 6655446;
       const initData = await signTelegramInitData(
         {
@@ -1070,7 +1070,7 @@ describe('Telegram Mini App Authentication Route (POST /api/auth/telegram)', () 
 
       expect(res.status).toBe(400);
       expect(json.success).toBe(false);
-      expect(json.error).toMatch(/Invalid wallet address format/i);
+      expect(json.error).toMatch(/Unsupported blockchain network/i);
     });
   });
 

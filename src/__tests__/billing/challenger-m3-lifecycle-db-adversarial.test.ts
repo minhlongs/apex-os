@@ -427,8 +427,12 @@ describe('Challenger M3-2: Tier Lifecycle, Audit Trail & Database Edge Cases', (
         const res1 = await dispatchRoute(ROUTE_PATH, 'POST', req1);
         expect(res1.status).toBe(500);
 
-        // Crucial invariant: The payment status must still be 'pending' (no partial commit)
-        expect(mockBillingDB.payments.get('pay-db-fail-01')?.status).toBe('pending');
+        // Audit 261213-wave2: the confirmation is claimed by a durable
+        // conditional UPDATE before the tier-activation batch, so a batch
+        // failure leaves the payment row 'confirmed' (claim committed) but
+        // NO partial tier activation. The retry must complete the activation
+        // exactly once -- it must not be deduped away, and must not double-run.
+        expect(mockBillingDB.payments.get('pay-db-fail-01')?.status).toBe('confirmed');
         expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.tier).toBe('BASIC');
         expect(mockBillingDB.tierActivations.filter(a => a.payment_id === 'pay-db-fail-01').length).toBe(0);
 
@@ -440,11 +444,16 @@ describe('Challenger M3-2: Tier Lifecycle, Audit Trail & Database Edge Cases', (
         });
         const res2 = await dispatchRoute(ROUTE_PATH, 'POST', req2);
 
-        // Mutex lock must have been released in finally block, so attempt 2 proceeds without deadlock!
+        // Audit 261213-wave2 review fix: the retry is NOT deduped away. A
+        // confirmed payment with no tier_activations row is reprocessed, and
+        // the idempotent activation INSERT (WHERE NOT EXISTS on payment_id)
+        // completes the upgrade exactly once.
         expect(res2.status).toBe(200);
         expect(res2.data.processed).toBe(true);
+        expect(res2.data.deduped).toBeUndefined();
 
-        // Verify full state committed on retry
+        // Payment remains confirmed (claim committed) and the retry completed
+        // the tier activation that the failed batch lost.
         expect(mockBillingDB.payments.get('pay-db-fail-01')?.status).toBe('confirmed');
         expect(mockBillingDB.profiles.get(DEFAULT_USER.id)?.tier).toBe('MASTER');
         expect(mockBillingDB.tierActivations.filter(a => a.payment_id === 'pay-db-fail-01').length).toBe(1);

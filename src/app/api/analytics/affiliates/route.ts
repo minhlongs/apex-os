@@ -78,7 +78,7 @@ export const GET = withRateLimit(async (request: NextRequest): Promise<Response>
             { ...data, meta: { ...data.meta, cached: true } },
             {
               headers: {
-                'Cache-Control': 'public, s-maxage=300, stale-while-revalidate=60',
+                'Cache-Control': 'private, no-store',
                 'X-Cache': 'HIT',
                 'X-Cache-Query-Time': String(Date.now() - startTime),
               },
@@ -119,7 +119,7 @@ export const GET = withRateLimit(async (request: NextRequest): Promise<Response>
 
     return NextResponse.json(response, {
       headers: {
-        'Cache-Control': 'public, s-maxage=300, stale-while-revalidate=60',
+        'Cache-Control': 'private, no-store',
         'X-Cache': 'MISS',
         'X-Cache-Query-Time': String(queryTime),
       },

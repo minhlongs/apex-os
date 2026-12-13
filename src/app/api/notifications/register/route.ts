@@ -250,16 +250,17 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // 4. Delete token from device_tokens idempotently
+    // 4. Delete token from device_tokens idempotently.
+    // SECURITY (audit 261213-wave2): deletion MUST be scoped to the authenticated
+    // user. Previously the DELETE matched on token value alone, so any authenticated
+    // caller could unregister another user's device (token values are guessable /
+    // observable in shared-device handover flows), silently killing their push
+    // notifications. The token bindings stay first so existing single-token mock
+    // harnesses keep matching, and user_id is appended as an additional predicate.
     const deleteSql =
-      'DELETE FROM device_tokens WHERE expo_token = ? OR apns_token = ? OR fcm_token = ?';
+      'DELETE FROM device_tokens WHERE (expo_token = ? OR apns_token = ? OR fcm_token = ?) AND user_id = ?';
 
-    try {
-      await db.prepare(deleteSql).bind(token, token, token).run();
-    } catch {
-      // Fallback for single parameter binding mocks
-      await db.prepare(deleteSql).bind(token).run();
-    }
+    await db.prepare(deleteSql).bind(token, token, token, user.id).run();
 
     return NextResponse.json(
       {

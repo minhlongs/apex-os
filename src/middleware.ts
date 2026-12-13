@@ -115,6 +115,14 @@ const rateLimiters = {
     windowMs: 60_000,
     prefix: 'payouts',
   }),
+  // SECURITY (audit 261213-wave1): unauthenticated web-vitals beacon endpoint.
+  // Browsers emit at most a handful of vitals per page load; 20/min/IP is
+  // generous headroom against write-amplification abuse.
+  '/api/analytics/web-vitals': createRateLimiter({
+    maxRequests: 20,
+    windowMs: 60_000,
+    prefix: 'web-vitals',
+  }),
 }
 
 function getRateLimiter(pathname: string): ((req: NextRequest) => Promise<NextResponse | null>) | null {

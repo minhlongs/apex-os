@@ -25,6 +25,19 @@ import {
 } from '@/lib/admin/stellar-actions';
 import { GET as getStellarHealthRoute } from '@/app/api/admin/settings/stellar/health/route';
 
+/**
+ * Admin request stub for the canonical requireAdminRole guard
+ * (audit 261213-wave2). The guard resolves the session through
+ * validateSessionWithBetterAuth -> auth.api.getSession, which the
+ * auth-factory mock below answers with an admin session; the mocked D1
+ * then returns role 'admin'.
+ */
+function adminRequest(): NextRequest {
+  return new NextRequest('https://apex-os.agencyos-openclaw.workers.dev/api/admin/settings/stellar/health', {
+    headers: { cookie: 'better-auth.session_token=admin_tok' },
+  });
+}
+
 const VALID_TURNKEY_PUB = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 const LEAK_CANARY_SECRET = 'SBCVY4S7F3Z6M5A2P7W6X5Q3R2T7Y4Z6M5A2P7W6X5Q3R2T7Y4Z6M5A2';
 
@@ -159,7 +172,7 @@ describe('Gate G8: Read-Only Stellar Horizon Health Boundary', () => {
     process.env.TURNKEY_STELLAR_HOT_WALLET_ADDRESS = VALID_TURNKEY_PUB;
     process.env.STELLAR_SECRET_KEY = LEAK_CANARY_SECRET;
 
-    const req = new NextRequest('https://apex-os.agencyos-openclaw.workers.dev/api/admin/settings/stellar/health');
+    const req = adminRequest();
     const res = await getStellarHealthRoute(req);
     expect(res.status).toBe(200);
 
@@ -182,7 +195,7 @@ describe('Gate G8: Read-Only Stellar Horizon Health Boundary', () => {
   it('refuses to fall back to STELLAR_SECRET_KEY in health/settings/test actions when TURNKEY_STELLAR_HOT_WALLET_ADDRESS is unset', async () => {
     process.env.STELLAR_SECRET_KEY = LEAK_CANARY_SECRET;
 
-    const req = new NextRequest('https://apex-os.agencyos-openclaw.workers.dev/api/admin/settings/stellar/health');
+    const req = adminRequest();
     const healthRes = await getStellarHealthRoute(req);
     const healthJson = await healthRes.json();
 
@@ -191,12 +204,12 @@ describe('Gate G8: Read-Only Stellar Horizon Health Boundary', () => {
     expect(healthJson.errors[0]).toContain('TURNKEY_STELLAR_HOT_WALLET_ADDRESS');
     expect(JSON.stringify(healthJson)).not.toContain(LEAK_CANARY_SECRET);
 
-    const settings = await getStellarSettings();
+    const settings = await getStellarSettings(req);
     expect(settings.config.secretKeyConfigured).toBe(false);
     expect(settings.config.senderAccountId).toBeNull();
     expect(settings.health).toBeNull();
 
-    const connTest = await testStellarConnection();
+    const connTest = await testStellarConnection(req);
     expect(connTest.success).toBe(false);
     expect(connTest.error).toContain('TURNKEY_STELLAR_HOT_WALLET_ADDRESS');
     expect(JSON.stringify(connTest)).not.toContain(LEAK_CANARY_SECRET);
@@ -223,7 +236,7 @@ describe('Gate G8: Read-Only Stellar Horizon Health Boundary', () => {
     expect((caughtError as Error).message).not.toContain(LEAK_CANARY_SECRET);
 
     // Admin health endpoint
-    const req = new NextRequest('https://apex-os.agencyos-openclaw.workers.dev/api/admin/settings/stellar/health');
+    const req = adminRequest();
     const res = await getStellarHealthRoute(req);
     const body = await res.json();
 

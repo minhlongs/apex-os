@@ -5,30 +5,30 @@
  *
  * Features:
  * - Cryptographic Telegram WebApp initData HMAC-SHA256 verification
- * - 24-hour replay attack prevention (401 on expired) & future clock skew tolerance
+ * - initData freshness window (24h) + future clock-skew rejection, plus durable
+ *   single-use replay dedup on the verified initData signature (audit 261213-wave2)
  * - Dual-mode account binding:
  *     1. Linking pre-authenticated user session to Telegram identity
  *     2. Auto-provisioning unauthenticated TMA user with synthetic email tg_{id}@telegram.apexos.io
  * - Idempotent upsert into telegram_users
  * - 30-day session issuance in sessions table & Set-Cookie
- * - Cryptographic wallet address format validation & profile binding
+ * - Payout wallet binding routed exclusively through the 48-hour timelock service
  * - Viral referral attribution from start_param (ref_<code) or referral_code
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyTelegramInitData } from '@/lib/telegram/crypto';
+import {
+  buildTelegramInitDataNonceKey,
+  claimTelegramInitDataNonce,
+  releaseTelegramInitDataNonce,
+  verifyTelegramInitData,
+} from '@/lib/telegram/crypto';
 import { getAuthenticatedUser, resolveDatabase } from '@/lib/auth/session-helper';
 import {
   buildGeoRestrictedResponse,
   evaluateGeoFence,
 } from '@/lib/compliance/geo-fence';
-import { isAscendancyGuardActive } from '@/lib/compliance/legacy-route-guards';
 import { getDB, type D1Database } from '@/lib/db';
-import {
-  validateWalletAddress,
-  type SupportedChain,
-  SUPPORTED_CHAINS,
-} from '@/lib/wallet/address-validation';
 import {
   isPhase1PayoutChain,
   proposeTimelockedWalletChange,
@@ -67,14 +67,17 @@ function getDatabase(request?: Request): D1Database | null {
 }
 
 /**
- * Resolves Telegram bot API token from environment with non-prod fallback
+ * Resolves Telegram bot API token from environment with test-only fallback
  */
 function getBotToken(): string {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (token && token.trim().length > 0) {
     return token.trim();
   }
-  if (process.env.NODE_ENV !== 'production') {
+  // SECURITY (audit 261213-wave1): fallback only under NODE_ENV=test. The
+  // previous `!== 'production'` check also allowed the hardcoded token on
+  // staging deployments that run with a non-production NODE_ENV.
+  if (process.env.NODE_ENV === 'test') {
     return 'test_bot_token';
   }
   return '';
@@ -121,6 +124,11 @@ export interface ExtendedTelegramAuthResponse extends TelegramAuthResponse {
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse<ExtendedTelegramAuthResponse>> {
+  // Tracks a claimed initData replay nonce so a mid-request failure can hand the
+  // nonce back instead of locking the legitimate user out for the full window.
+  let claimedNonceKey: string | null = null;
+  let claimedNonceDb: D1Database | null = null;
+
   try {
     // 0. Enforce Edge Geo-Fence & Vietnam BLOCK_VN_SIGNUPS kill-switch even on direct route invocation
     const earlyDb = getDatabase(request);
@@ -189,7 +197,9 @@ export async function POST(request: NextRequest): Promise<NextResponse<ExtendedT
       }
     }
 
-    // 3. Cryptographically verify initData (with 24h replay attack prevention & future clock skew)
+    // 3. Cryptographically verify initData (24h freshness window + future clock-skew rejection).
+    // Signature verification alone is NOT replay protection; the single-use claim
+    // in step 5b is what makes a captured blob unusable a second time.
     const verification = await verifyTelegramInitData(initData, botToken);
     if (!verification.isValid || !verification.data) {
       return NextResponse.json(
@@ -202,7 +212,6 @@ export async function POST(request: NextRequest): Promise<NextResponse<ExtendedT
     }
 
     const { user: tgUser, auth_date: authDate, start_param: startParam } = verification.data;
-    const ascendancyWalletGuard = await isAscendancyGuardActive(earlyDb, 'wallet_change_requests');
 
     // 4. Validate wallet address format if provided
     const rawAddress = (body.wallet_address ?? body.walletAddress)?.trim();
@@ -216,33 +225,19 @@ export async function POST(request: NextRequest): Promise<NextResponse<ExtendedT
           { status: 400 }
         );
       }
-      if (ascendancyWalletGuard) {
-        if (!isPhase1PayoutChain(rawChain)) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: `Unsupported blockchain network: '${rawChain}'. Phase 1 supports only: stellar, arbitrum, base`,
-            },
-            { status: 400 }
-          );
-        }
-        walletToBind = { address: rawAddress, chain: rawChain };
-      } else {
-        if (!SUPPORTED_CHAINS.includes(rawChain as SupportedChain)) {
-          return NextResponse.json(
-            { success: false, error: `Unsupported blockchain network: '${rawChain}'` },
-            { status: 400 }
-          );
-        }
-        const supportedChain = rawChain as SupportedChain;
-        if (!validateWalletAddress(rawAddress, supportedChain)) {
-          return NextResponse.json(
-            { success: false, error: `Invalid wallet address format for ${supportedChain} network` },
-            { status: 400 }
-          );
-        }
-        walletToBind = { address: rawAddress, chain: supportedChain };
+      // SECURITY (audit 261213-wave2): the Phase 1 chain gate is no longer
+      // conditional on the Ascendancy guard probe. Ethereum L1 and Solana are
+      // DISABLED_PHASE1 payout rails and must be rejected on every runtime.
+      if (!isPhase1PayoutChain(rawChain)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Unsupported blockchain network: '${rawChain}'. Phase 1 supports only: stellar, arbitrum, base`,
+          },
+          { status: 400 }
+        );
       }
+      walletToBind = { address: rawAddress, chain: rawChain };
     }
 
     // 5. Acquire Cloudflare D1 Database
@@ -252,6 +247,36 @@ export async function POST(request: NextRequest): Promise<NextResponse<ExtendedT
       return NextResponse.json(
         { success: false, error: 'Database service unavailable' },
         { status: 503 }
+      );
+    }
+
+    // 5b. Durable single-use replay dedup (audit 261213-wave2).
+    // `verifyTelegramInitData` only enforces auth_date freshness: a captured
+    // initData blob stays cryptographically valid for its whole 24h window and
+    // could be replayed to mint a fresh 30-day session (and, before this wave,
+    // to re-bind a payout wallet) as many times as the attacker liked. The
+    // verified signature is the canonical identity of the payload, so it is
+    // claimed exactly once here, before any profile/session side effect.
+    claimedNonceKey = buildTelegramInitDataNonceKey(verification.data.hash);
+    claimedNonceDb = db;
+    const nonceClaim = await claimTelegramInitDataNonce(claimedNonceKey, { db });
+    if (!nonceClaim.claimed) {
+      logWarn(
+        `[Telegram Auth] Rejected initData for telegram_id ${tgUser.id} (${nonceClaim.reason})`
+      );
+      return NextResponse.json(
+        {
+          success: false,
+          code:
+            nonceClaim.reason === 'REPLAY_DETECTED'
+              ? 'INITDATA_REPLAY_DETECTED'
+              : 'INITDATA_NONCE_STORE_UNAVAILABLE',
+          error:
+            nonceClaim.reason === 'REPLAY_DETECTED'
+              ? 'This login payload has already been used'
+              : 'Replay protection store is unavailable',
+        },
+        { status: nonceClaim.reason === 'REPLAY_DETECTED' ? 401 : 503 }
       );
     }
 
@@ -503,57 +528,33 @@ export async function POST(request: NextRequest): Promise<NextResponse<ExtendedT
       }
     }
 
-    // 7. Wallet Binding (48h Timelock enforced when Ascendancy schema/runtime is active)
+    // 7. Wallet Binding — always through the 48-hour timelock service.
+    // SECURITY (audit 261213-wave2): this route used to write
+    // `profiles.wallet_address` directly whenever the Ascendancy guard probed
+    // inactive, which let a replayed or stolen Telegram initData bind an
+    // attacker-controlled payout wallet that was withdrawable immediately.
+    // Telegram binding now uses the same timelocked proposal path as
+    // POST /api/profile/wallet; maturity is decided from
+    // `wallet_change_requests.unlock_at` against the server clock.
     if (walletToBind) {
-      if (ascendancyWalletGuard) {
-        const proposal = await proposeTimelockedWalletChange(db, {
-          authenticatedUserId: userId,
-          proposedAddress: walletToBind.address,
-          proposedChain: walletToBind.chain,
-          requestedIp:
-            request.headers.get('cf-connecting-ip') ??
-            request.headers.get('x-forwarded-for') ??
-            null,
-        });
-        if (!proposal.success) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: proposal.error || 'Wallet change rejected by 48-hour timelock policy',
-            },
-            { status: proposal.status }
-          );
-        }
-      } else {
-        await db
-          .prepare(
-            `UPDATE profiles SET
-              wallet_address = ?,
-              preferred_chain = ?,
-              updated_at = datetime('now')
-            WHERE id = ?`
-          )
-          .bind(walletToBind.address, walletToBind.chain, userId)
-          .run();
-
-        profile.wallet_address = walletToBind.address;
-        profile.preferred_chain = walletToBind.chain;
-
-        try {
-          await db
-            .prepare(
-              `INSERT INTO wallet_connections (id, profile_id, wallet_address, preferred_chain, is_primary, connected_at, last_used_at)
-               VALUES (?, ?, ?, ?, 1, datetime('now'), datetime('now'))
-               ON CONFLICT (profile_id, wallet_address) DO UPDATE SET
-                 preferred_chain = excluded.preferred_chain,
-                 is_primary = 1,
-                 last_used_at = datetime('now')`
-            )
-            .bind(crypto.randomUUID(), userId, walletToBind.address, walletToBind.chain)
-            .run();
-        } catch (wcErr) {
-          logWarn('[Telegram Auth] wallet_connections upsert notice:', wcErr);
-        }
+      const proposal = await proposeTimelockedWalletChange(db, {
+        authenticatedUserId: userId,
+        proposedAddress: walletToBind.address,
+        proposedChain: walletToBind.chain,
+        requestedIp:
+          request.headers.get('cf-connecting-ip') ??
+          request.headers.get('x-forwarded-for') ??
+          null,
+      });
+      if (!proposal.success) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: proposal.code,
+            error: proposal.error || 'Wallet change rejected by 48-hour timelock policy',
+          },
+          { status: proposal.status }
+        );
       }
     }
 
@@ -783,6 +784,14 @@ export async function POST(request: NextRequest): Promise<NextResponse<ExtendedT
     return response;
   } catch (error) {
     logError('[Telegram Auth] Unexpected error:', error);
+    // Hand the replay nonce back so a transient server fault does not burn the
+    // user's only valid initData for the whole freshness window. This never
+    // widens the replay surface: a retry still has to carry a valid Telegram
+    // signature.
+    if (claimedNonceKey) {
+      await releaseTelegramInitDataNonce(claimedNonceKey, { db: claimedNonceDb });
+      claimedNonceKey = null;
+    }
     return NextResponse.json(
       {
         success: false,

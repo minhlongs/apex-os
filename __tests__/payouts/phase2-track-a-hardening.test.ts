@@ -961,9 +961,13 @@ describe('Phase 2 Track A Hardening (G8 Turnkey HSM & G9 Multichain Money Precis
     function installMockAdminAndKv(kvOverrides?: { put?: () => Promise<void> }) {
       const sqlite = new Database(':memory:');
       sqlite.exec(`
-        CREATE TABLE profiles (id TEXT PRIMARY KEY, role TEXT NOT NULL);
-        INSERT INTO profiles (id, role) VALUES ('admin-1', 'admin');
+        CREATE TABLE profiles (id TEXT PRIMARY KEY, email TEXT, role TEXT NOT NULL);
+        INSERT INTO profiles (id, email, role) VALUES ('admin-1', 'admin@apex-os.io', 'admin');
       `);
+      // Canonical requireAdminRole guard (audit 261213-wave2) resolves the
+      // database through lib/db's cached wrapper, so reset it before
+      // installing the fresh mock (same pattern as the Task 1 fixtures).
+      resetDB();
       (globalThis as Record<string, unknown>).DB = new SqliteD1Adapter(sqlite);
 
       const store = new Map<string, string>();
@@ -985,17 +989,23 @@ describe('Phase 2 Track A Hardening (G8 Turnkey HSM & G9 Multichain Money Precis
     it('accepts canonical Horizon HTTPS URLs and explicitly allowlisted hosts', async () => {
       const { sqlite, store } = installMockAdminAndKv();
 
-      const r1 = await updateStellarConfig({ horizonUrl: 'https://horizon.stellar.org' });
+      // Canonical requireAdminRole guard (audit 261213-wave2): resolve the
+      // session from a request carrying the mocked Better Auth cookie.
+      const req = new NextRequest('https://apex-os.agencyos-openclaw.workers.dev/api/admin/settings/stellar', {
+        headers: { cookie: 'better-auth.session_token=admin_tok' },
+      });
+
+      const r1 = await updateStellarConfig(req, { horizonUrl: 'https://horizon.stellar.org' });
       expect(r1.success).toBe(true);
 
-      const r2 = await updateStellarConfig({ horizonUrl: 'https://horizon-testnet.stellar.org/' });
+      const r2 = await updateStellarConfig(req, { horizonUrl: 'https://horizon-testnet.stellar.org/' });
       expect(r2.success).toBe(true);
       expect(JSON.parse(store.get('stellar_config') ?? '{}').horizonUrl).toBe(
         'https://horizon-testnet.stellar.org'
       );
 
       process.env.STELLAR_ALLOWED_HORIZON_HOSTS = 'horizon.apex-node.example';
-      const r3 = await updateStellarConfig({ horizonUrl: 'https://horizon.apex-node.example' });
+      const r3 = await updateStellarConfig(req, { horizonUrl: 'https://horizon.apex-node.example' });
       expect(r3.success).toBe(true);
 
       sqlite.close();
@@ -1003,6 +1013,10 @@ describe('Phase 2 Track A Hardening (G8 Turnkey HSM & G9 Multichain Money Precis
 
     it('rejects non-HTTPS, localhost, private/link-local IPs, credentials, and non-allowlisted hosts', async () => {
       const { sqlite } = installMockAdminAndKv();
+
+      const req = new NextRequest('https://apex-os.agencyos-openclaw.workers.dev/api/admin/settings/stellar', {
+        headers: { cookie: 'better-auth.session_token=admin_tok' },
+      });
 
       const blockedUrls = [
         'http://horizon.stellar.org',
@@ -1016,7 +1030,7 @@ describe('Phase 2 Track A Hardening (G8 Turnkey HSM & G9 Multichain Money Precis
       ];
 
       for (const badUrl of blockedUrls) {
-        const res = await updateStellarConfig({ horizonUrl: badUrl });
+        const res = await updateStellarConfig(req, { horizonUrl: badUrl });
         expect(res.success).toBe(false);
         expect(res.error).toBeTruthy();
       }
@@ -1033,7 +1047,11 @@ describe('Phase 2 Track A Hardening (G8 Turnkey HSM & G9 Multichain Money Precis
         },
       });
 
-      const res = await updateStellarConfig({ horizonUrl: 'https://horizon.stellar.org' });
+      const req = new NextRequest('https://apex-os.agencyos-openclaw.workers.dev/api/admin/settings/stellar', {
+        headers: { cookie: 'better-auth.session_token=admin_tok' },
+      });
+
+      const res = await updateStellarConfig(req, { horizonUrl: 'https://horizon.stellar.org' });
       expect(res.success).toBe(false);
       expect(res.error).toBeDefined();
       expect(res.error).not.toContain(LEAK_STELLAR_SECRET);

@@ -46,3 +46,22 @@ coverage/
 .agents/
 *.bak
 *.tsbuildinfo
+
+# --- Agent-generated design & planning artifacts (audit 261213-wave3 hygiene) ---
+# plans/ itself stays committable (curated plans are tracked); only the
+# agent-generated artifact subpaths below are ignored.
+/plans/journals/
+/plans/reports/advise-*
+/plans/261025-*/
+/plans/261026-*/
+/docs/archive/
+/docs/design-system/
+/docs/brainstorm-*.md
+/public/stitch/
+/.claude/agent-memory/
+/.claude/state/
+
+# --- Generated perf/benchmark artifacts (regenerable via scripts/) ---
+.coverage
+/lighthouse-*.json
+/load-test-*.json

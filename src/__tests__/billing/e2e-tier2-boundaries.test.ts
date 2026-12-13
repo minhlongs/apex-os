@@ -786,7 +786,8 @@ describe('Tier 2: Boundary & Corner Cases', () => {
   // F7: Wallet Address Validation Boundaries
   // ==========================================================================
   describe('F7: Wallet Address Validation Boundaries', () => {
-    it('F7-B1: rejects Ethereum address missing 0x prefix with 400 Bad Request', async () => {
+    // Audit 261213-wave2: non-Phase1 chains are rejected before address validation.
+    it('F7-B1: rejects Ethereum address missing 0x prefix (non-Phase1 chain)', async () => {
       const rawHexWithoutPrefix = '742d35Cc6634C0532925a3b844Bc954e7595f0bE';
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
@@ -797,7 +798,7 @@ describe('Tier 2: Boundary & Corner Cases', () => {
       const res = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', req);
       if (res.implemented) {
         expect(res.status).toBe(400);
-        expect(res.error).toMatch(/format|invalid/i);
+        expect(res.error).toMatch(/unsupported payout network/i);
       } else {
         expect(res.status).toBe(501);
       }

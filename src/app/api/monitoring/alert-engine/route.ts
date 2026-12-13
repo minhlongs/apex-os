@@ -20,6 +20,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { runAlertEngine, getAlertRules, getAlertEngine } from '@/lib/monitoring/alert-engine';
 import type { EvaluationStats, CircuitBreakerEntry } from '@/types/evaluation-state';
 import { error as logError } from '@/lib/logger';
+import { verifyMonitoringAccess } from '@/lib/auth/monitoring-auth';
 
 // ============================================================================
 // GET /api/monitoring/alert-engine
@@ -27,6 +28,10 @@ import { error as logError } from '@/lib/logger';
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     // @ts-ignore - D1 binding
     const db = typeof DB !== 'undefined' ? DB : null;
 
@@ -131,6 +136,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
+    // SECURITY (audit 261213): admin session or CRON_SECRET required.
+    const auth = await verifyMonitoringAccess(request);
+    if (!auth.authorized) return auth.response;
+
     // @ts-ignore - D1 binding
     const db = typeof DB !== 'undefined' ? DB : null;
 

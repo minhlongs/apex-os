@@ -5,7 +5,7 @@
  *
  * Caching:
  * - Global KV cache with 5 minute TTL (affiliate stats don't change minute-by-minute)
- * - Cache-Control: public, s-maxage=300, stale-while-revalidate=60
+ * - Cache-Control: private, no-store (SECURITY audit 261213-wave1: was public s-maxage; authed data must not be CDN-cacheable)
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -89,7 +89,7 @@ export async function GET(request: NextRequest): Promise<Response> {
 
         return NextResponse.json(cached, {
           headers: {
-            'Cache-Control': 'public, s-maxage=300, stale-while-revalidate=60',
+            'Cache-Control': 'private, no-store',
             'X-Cache': 'HIT',
             'X-Cache-Query-Time': String(queryTime),
           },
@@ -191,7 +191,7 @@ export async function GET(request: NextRequest): Promise<Response> {
 
     return NextResponse.json(responseData, {
       headers: {
-        'Cache-Control': 'public, s-maxage=300, stale-while-revalidate=60',
+        'Cache-Control': 'private, no-store',
         'X-Cache': 'MISS',
         'X-Cache-Query-Time': String(totalTime),
         'X-DB-Query-Time': String(DB_TIME),
@@ -200,7 +200,7 @@ export async function GET(request: NextRequest): Promise<Response> {
   } catch (error) {
     logError('Error fetching top affiliates:', error);
     return NextResponse.json(
-      { error: 'Internal server error', details: String(error) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }
