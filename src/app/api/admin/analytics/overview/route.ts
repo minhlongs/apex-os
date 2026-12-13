@@ -10,7 +10,7 @@ import { getGlobalCacheKey, getCached, setCache, isKVAvailable } from '@/lib/cac
  *
  * Caching:
  * - Global KV cache with 60s TTL (data refreshed from Cloudflare API)
- * - Cache-Control: public, s-maxage=60, stale-while-revalidate=30
+ * - Cache-Control: private, no-store (SECURITY audit 261213-wave1: was public s-maxage; authed data must not be CDN-cacheable)
  *
  * Required environment variables:
  * - CLOUDFLARE_API_TOKEN
@@ -41,7 +41,7 @@ return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
       const queryTime = Date.now() - startTime;
       return NextResponse.json(cached, {
         headers: {
-          'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=30',
+          'Cache-Control': 'private, no-store',
           'X-Cache': 'HIT',
           'X-Cache-Query-Time': String(queryTime),
           'Vary': 'Accept, Accept-Encoding',
@@ -89,7 +89,7 @@ return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
     return NextResponse.json(responseData, {
       headers: {
-        'Cache-Control': 'public, s-maxage=60, stale-while-revalidate=30',
+        'Cache-Control': 'private, no-store',
         'X-Cache': 'MISS',
         'X-Cache-Query-Time': String(totalTime),
         'X-Cache-TTL': '60',

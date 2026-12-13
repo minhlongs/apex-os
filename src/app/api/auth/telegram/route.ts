@@ -67,14 +67,17 @@ function getDatabase(request?: Request): D1Database | null {
 }
 
 /**
- * Resolves Telegram bot API token from environment with non-prod fallback
+ * Resolves Telegram bot API token from environment with test-only fallback
  */
 function getBotToken(): string {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (token && token.trim().length > 0) {
     return token.trim();
   }
-  if (process.env.NODE_ENV !== 'production') {
+  // SECURITY (audit 261213-wave1): fallback only under NODE_ENV=test. The
+  // previous `!== 'production'` check also allowed the hardcoded token on
+  // staging deployments that run with a non-production NODE_ENV.
+  if (process.env.NODE_ENV === 'test') {
     return 'test_bot_token';
   }
   return '';

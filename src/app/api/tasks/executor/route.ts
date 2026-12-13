@@ -6,7 +6,15 @@ function isAuthorized(request: NextRequest): boolean {
   const secret = process.env.CRON_SECRET;
   if (!secret) return false;
   const header = request.headers.get('authorization');
-  return header === `Bearer ${secret}`;
+  if (!header) return false;
+  // SECURITY (audit 261213-wave1): constant-time compare instead of `===`.
+  const expected = `Bearer ${secret}`;
+  if (header.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < header.length; i++) {
+    diff |= header.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 function badRequest(message: string) {

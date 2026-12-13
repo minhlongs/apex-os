@@ -7,12 +7,21 @@ import {
 import { sanctionsScreeningService } from '@/lib/compliance/sanctions-service';
 import { WebhookCrypto, sha256Hash } from '@/lib/webhooks/crypto';
 import type { SupportedPayoutChain } from '@/lib/payouts/types';
+import { isProductionOrStagingRuntime } from '@/lib/auth/runtime-env';
 
 const FX_RATE_VND_PER_USDC = 25400;
 const SEPAY_SETTLEMENT_FEE_RATE = 0.01;
 const AI_MAX_SLIPPAGE_GUARD_BPS = 15.0;
 
 export async function POST(request: NextRequest) {
+  // SECURITY (audit 261213-wave1): demo sandbox actions (sanctions probes,
+  // webhook signing, arbitrage math) are not a production surface. Disabled
+  // on deployed staging/production so the endpoint cannot be used as an
+  // unauthenticated oracle or write amplifier.
+  if (isProductionOrStagingRuntime()) {
+    return NextResponse.json({ ok: false, error: 'Not found' }, { status: 404 });
+  }
+
   let body: Record<string, unknown>;
   try {
     const parsed = await request.json();

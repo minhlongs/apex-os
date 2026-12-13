@@ -19,6 +19,7 @@ import {
 } from '@/lib/compliance/provider';
 import { releaseHeldPayouts } from '@/lib/compliance/auto-release-service';
 import { complianceAuditService } from '@/lib/compliance/audit-service';
+import { isProductionOrStagingRuntime } from '@/lib/auth/runtime-env';
 import * as logger from '@/lib/logger';
 
 function resolveDatabase(request?: Request): D1Database | null {
@@ -93,23 +94,26 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   // 1. Resolve webhook secret & enforce production security guard
-  const isProduction = process.env.NODE_ENV === 'production';
+  // SECURITY (audit 261213-wave1): use isProductionOrStagingRuntime so a
+  // staging deploy with non-production NODE_ENV cannot fall back to the
+  // hardcoded test secret.
+  const isDeployed = isProductionOrStagingRuntime();
   const configuredSecret =
     process.env.KYC_WEBHOOK_SECRET ||
     (request as any)?.env?.KYC_WEBHOOK_SECRET;
 
   if (
-    isProduction &&
+    isDeployed &&
     (!configuredSecret || configuredSecret === 'test_kyc_webhook_secret')
   ) {
-    logger.error('[KYC Webhook] Insecure or missing webhook secret in production');
+    logger.error('[KYC Webhook] Insecure or missing webhook secret in deployed runtime');
     return NextResponse.json(
       { error: 'Webhook secret is not configured' },
       { status: 500 }
     );
   }
 
-  const secret = configuredSecret || (isProduction ? '' : 'test_kyc_webhook_secret');
+  const secret = configuredSecret || (isDeployed ? '' : 'test_kyc_webhook_secret');
   if (!secret) {
     logger.error('[KYC Webhook] Webhook secret is not configured');
     return NextResponse.json(
@@ -167,7 +171,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   }
 
   const isProdOrEnforced =
-    isProduction ||
+    isDeployed ||
     process.env.APP_ENV === 'production' ||
     process.env.ENFORCE_ASCENDANCY_GUARDS === 'true' ||
     kycDisabledByMigration;

@@ -28,7 +28,8 @@ function getWebhookSecret(request?: Request): string {
   if (secret && secret.trim().length > 0) {
     return secret.trim();
   }
-  if (process.env.NODE_ENV !== 'production') {
+  // SECURITY (audit 261213-wave1): fallback only under NODE_ENV=test.
+  if (process.env.NODE_ENV === 'test') {
     return 'test_telegram_webhook_secret';
   }
   return '';
@@ -45,7 +46,10 @@ function getBotToken(request?: Request): string {
   if (token && token.trim().length > 0) {
     return token.trim();
   }
-  if (process.env.NODE_ENV !== 'production') {
+  // SECURITY (audit 261213-wave1): fallback only under NODE_ENV=test. The
+  // previous `!== 'production'` check also allowed the hardcoded token on
+  // staging deployments that run with a non-production NODE_ENV.
+  if (process.env.NODE_ENV === 'test') {
     return 'test_bot_token';
   }
   return '';

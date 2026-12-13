@@ -45,7 +45,7 @@ export async function GET(request: NextRequest) {
       const queryTime = Date.now() - startTime;
       return NextResponse.json(cached, {
         headers: {
-          'Cache-Control': 'public, s-maxage=120, stale-while-revalidate=60',
+          'Cache-Control': 'private, no-store',
           'X-Cache': 'HIT',
           'X-Cache-Query-Time': String(queryTime),
           Vary: 'Accept, Accept-Encoding',
@@ -99,7 +99,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(data, {
       headers: {
-        'Cache-Control': 'public, s-maxage=120, stale-while-revalidate=60',
+        'Cache-Control': 'private, no-store',
         'X-Cache': 'MISS',
         'X-Cache-Query-Time': String(totalTime),
         'X-Cache-TTL': '120',

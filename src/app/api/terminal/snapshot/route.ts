@@ -26,9 +26,19 @@ import {
   DEFAULT_ALERT_CONFIGS,
   SLOW_QUERY_THRESHOLD_MS,
 } from '@/lib/monitoring/d1-monitor';
-import { WebhookCrypto, sha256Hash } from '@/lib/webhooks/crypto';
+import { sha256Hash } from '@/lib/webhooks/crypto';
+import { isProductionOrStagingRuntime } from '@/lib/auth/runtime-env';
 
 export async function GET() {
+  // SECURITY (audit 261213-wave1): the demo sandbox terminal is not a
+  // production surface. On deployed staging/production it is disabled
+  // outright (404) so it cannot be probed, and it never signs anything with
+  // TERMINAL_HMAC_SECRET (the previous response leaked an HMAC digest
+  // computed with the live secret to anonymous callers).
+  if (isProductionOrStagingRuntime()) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  }
+
   // Execute real domain services from src/lib/*
   const liveArbitrage = calculateArbitrageMetrics(0.00065, 0, 0.0004, 50);
   const benchmark150k = calculateVolumeSavings(liveArbitrage.spreadBps, 150000);
@@ -36,16 +46,10 @@ export async function GET() {
     '0xd90e2f925da726b50c4ed8d0fb90ad053324f31b',
     'ethereum'
   );
-  const hmacSecret = process.env.TERMINAL_HMAC_SECRET;
-  if (!hmacSecret) {
-    return NextResponse.json(
-      { error: 'TERMINAL_HMAC_SECRET not configured on server' },
-      { status: 500 }
-    );
-  }
-  const sampleHmacDigest = await WebhookCrypto.computeSignature(
-    WEBHOOK_SANDBOX_PRESETS[0].samplePayload,
-    hmacSecret
+  // SECURITY (audit 261213-wave1): dev-only demo digest derived from a fixed
+  // public demo string — never from TERMINAL_HMAC_SECRET.
+  const sampleHmacDigest = await sha256Hash(
+    'stitch-terminal-demo:' + WEBHOOK_SANDBOX_PRESETS[0].samplePayload
   );
   const r2RootProofDigest = await sha256Hash(
     R2_MERKLE_SNAPSHOTS[0].r2ObjectKey + ':' + R2_MERKLE_SNAPSHOTS[0].merkleRootHash
