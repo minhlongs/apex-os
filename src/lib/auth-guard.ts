@@ -1,95 +1,154 @@
 /**
-* Admin role guard for API routes.
-*
-* Usage (with request):
-*   const admin = await requireAdminRole(request);
-*   if (!admin) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-*
-* Usage (server actions / no request available):
-*   const admin = await requireAdminRole();
-*   if (!admin) return { success: false, error: 'Unauthorized' };
-*/
+ * Canonical admin guard for /api/admin/* API routes (audit 261213-wave2).
+ *
+ * Consolidates the divergent admin guards (the old requireAdminRole, the
+ * next/headers-based requireAdmin in api/admin/actions.ts, and the inline
+ * session+role checks that used to live in individual admin routes) onto a
+ * single implementation:
+ *
+ *   1. Session required — resolved via `getAuthenticatedUser` (Better Auth
+ *      session cookie OR bearer token validated against the D1 sessions
+ *      table). No session -> 401.
+ *   2. Role check — `profiles.role` must be in ADMIN_ROLES
+ *      (admin | superadmin | super_admin, case-insensitive), matching the
+ *      canonical monitoring (verifyMonitoringAccess) and payout
+ *      (verifyAdminPayoutAccess) guards. Missing/unknown role -> 403.
+ *   3. Fail closed — DB unavailable -> 503; role lookup error -> 401.
+ *   4. Consistent response shape — `{ success: false, code, error }`; no
+ *      internal details (stack traces, SQL, env values) ever leak.
+ *   5. `Cache-Control: private, no-store` on every guard response (wave-1
+ *      pattern: authed/admin responses must never be CDN-cacheable).
+ *
+ * The previous no-argument fallback (empty Headers + empty cookies) could
+ * never resolve a session and silently 401'd every caller — e.g.
+ * /api/admin/settings/api-keys GET called `requireAdminRole()` without the
+ * request. `request` is now a required parameter, so the compiler rejects
+ * argument-less calls.
+ *
+ * Usage:
+ *   const admin = await requireAdminRole(request);
+ *   if (!admin.authorized) return admin.response;
+ *   // admin.admin.userId / .role / .email
+ */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { error as logError } from '@/lib/logger';
-import { createAuth } from '@/lib/auth/auth-factory';
-import { getDB } from '@/lib/db';
+import { getAuthenticatedUser, resolveDatabase } from '@/lib/auth/session-helper';
 
 export interface AdminSession {
-userId: string;
-role: string;
-email: string;
+  userId: string;
+  role: string;
+  email: string;
+}
+
+export interface AdminGuardSuccess {
+  authorized: true;
+  admin: AdminSession;
+  response?: undefined;
+}
+
+export interface AdminGuardFailure {
+  authorized: false;
+  status: 401 | 403 | 503;
+  code: string;
+  error: string;
+  response: NextResponse;
+  admin?: undefined;
+}
+
+export type AdminGuardResult = AdminGuardSuccess | AdminGuardFailure;
+
+/** Admin-equivalent roles (mirrors verifyMonitoringAccess / verifyAdminPayoutAccess). */
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'super_admin']);
+
+const PRIVATE_NO_STORE = { 'Cache-Control': 'private, no-store' } as const;
+
+function unauthorized(): AdminGuardFailure {
+  return {
+    authorized: false,
+    status: 401,
+    code: 'UNAUTHENTICATED',
+    error: 'Unauthorized',
+    response: NextResponse.json(
+      { success: false, code: 'UNAUTHENTICATED', error: 'Unauthorized' },
+      { status: 401, headers: PRIVATE_NO_STORE }
+    ),
+  };
+}
+
+function forbidden(): AdminGuardFailure {
+  return {
+    authorized: false,
+    status: 403,
+    code: 'ADMIN_ROLE_REQUIRED',
+    error: 'Forbidden: Admin access required',
+    response: NextResponse.json(
+      { success: false, code: 'ADMIN_ROLE_REQUIRED', error: 'Forbidden: Admin access required' },
+      { status: 403, headers: PRIVATE_NO_STORE }
+    ),
+  };
+}
+
+function dbUnavailable(): AdminGuardFailure {
+  return {
+    authorized: false,
+    status: 503,
+    code: 'DB_UNAVAILABLE',
+    error: 'Database unavailable',
+    response: NextResponse.json(
+      { success: false, code: 'DB_UNAVAILABLE', error: 'Database unavailable' },
+      { status: 503, headers: PRIVATE_NO_STORE }
+    ),
+  };
 }
 
 /**
-* Verify that the current session user has the admin role.
-* When called with a NextRequest, extracts session from headers/cookies.
-* When called without arguments, reads session from global DB binding
-* (suitable for server actions where request is not available).
-*
-* @param request - Optional NextRequest for session extraction
-* @returns Admin session info or null if not authorized
-*/
+ * Verify the request carries a valid session whose profile holds an admin
+ * role. Returns a discriminated result: on failure, `response` is a
+ * consistent 401/403/503 JSON response safe to return directly.
+ */
 export async function requireAdminRole(
-request?: NextRequest
-): Promise<AdminSession | null> {
-try {
-const db = getDB();
+  request: NextRequest
+): Promise<AdminGuardResult> {
+  const db = resolveDatabase();
+  if (!db) {
+    return dbUnavailable();
+  }
 
-if (request) {
-const auth = createAuth({ DB: db as any });
-const sessionResult = await auth.api.getSession({
-headers: request.headers,
-cookies: request.cookies as unknown as Record<string, string>,
-});
+  // Phase 1: session required (Better Auth cookie or D1-validated bearer).
+  let userId: string | null = null;
+  try {
+    const user = await getAuthenticatedUser(request, db);
+    userId = user?.id ?? null;
+  } catch {
+    // Fail closed on any session-resolution error.
+    userId = null;
+  }
 
-if (!sessionResult?.user) {
-return null;
-}
+  if (!userId) {
+    return unauthorized();
+  }
 
-const userId = (sessionResult.user as { id: string }).id;
-const profile = await db
-.prepare('SELECT role, email FROM profiles WHERE id = ?')
-.bind(userId)
-.first() as { role: string; email: string } | undefined;
+  // Phase 2: admin role check. Fail closed on lookup errors.
+  try {
+    const profile = await db
+      .prepare('SELECT role, email FROM profiles WHERE id = ?')
+      .bind(userId)
+      .first<{ role: string | null; email: string | null }>();
 
-if (!profile || profile.role !== 'admin') {
-return null;
-}
+    const role = (profile?.role ?? '').trim().toLowerCase();
+    if (!profile || !ADMIN_ROLES.has(role)) {
+      return forbidden();
+    }
 
-return { userId, role: profile.role, email: profile.email };
-}
-
-// No request provided — fall back to global DB binding
-// Used by server actions where request is not available
-const globalDB = (globalThis as unknown as { DB: any }).DB;
-if (!globalDB) {
-return null;
-}
-
-const auth = createAuth({ DB: globalDB as any });
-const sessionResult = await auth.api.getSession({
-headers: new Headers(),
-cookies: {} as Record<string, string>,
-});
-
-if (!sessionResult?.user) {
-return null;
-}
-
-const userId = (sessionResult.user as { id: string }).id;
-const profile = await globalDB
-.prepare('SELECT role, email FROM profiles WHERE id = ?')
-.bind(userId)
-.first() as { role: string; email: string } | undefined;
-
-if (!profile || profile.role !== 'admin') {
-return null;
-}
-
-return { userId, role: profile.role, email: profile.email };
-} catch (error) {
-logError('requireAdminRole error:', error);
-return null;
-}
+    return {
+      authorized: true,
+      admin: {
+        userId,
+        role: profile.role ?? '',
+        email: profile.email ?? '',
+      },
+    };
+  } catch {
+    return unauthorized();
+  }
 }

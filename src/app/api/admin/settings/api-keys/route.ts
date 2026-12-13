@@ -4,20 +4,27 @@ import { error as logError } from '@/lib/logger';
 * GET: lay danh sach keys
 * POST: them key moi
 * DELETE: xoa key
+*
+* SECURITY (audit 261213-wave2): every handler authenticates via the canonical
+* requireAdminRole guard BEFORE any data access. GET previously called
+* requireAdminRole() without the request, which could never resolve a session
+* (the old no-arg fallback used empty headers/cookies) and 401'd every caller.
 */
 
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAdminRole } from '@/lib/auth-guard'
 import { getUserKeys, addApiKey, deleteApiKey } from '@/app/[locale]/admin/settings/api-keys/actions'
 
-export async function GET() {
+const PRIVATE_NO_STORE = { 'Cache-Control': 'private, no-store' } as const
+
+export async function GET(request: NextRequest) {
 try {
-const admin = await requireAdminRole()
-if (!admin) {
-return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+const admin = await requireAdminRole(request)
+if (!admin.authorized) {
+return admin.response
 }
 const keys = await getUserKeys()
-return NextResponse.json({ keys })
+return NextResponse.json({ keys }, { headers: PRIVATE_NO_STORE })
 } catch (error) {
 logError('[Admin API Keys API] GET error:', error)
 return NextResponse.json(
@@ -30,8 +37,8 @@ return NextResponse.json(
 export async function POST(request: NextRequest) {
 try {
 const admin = await requireAdminRole(request)
-if (!admin) {
-return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+if (!admin.authorized) {
+return admin.response
 }
 const formData = await request.formData()
 const result = await addApiKey(formData)
@@ -43,7 +50,7 @@ return NextResponse.json(
 )
 }
 
-return NextResponse.json({ success: true })
+return NextResponse.json({ success: true }, { headers: PRIVATE_NO_STORE })
 } catch (error) {
 logError('[Admin API Keys API] POST error:', error)
 return NextResponse.json(
@@ -56,8 +63,8 @@ return NextResponse.json(
 export async function DELETE(request: NextRequest) {
 try {
 const admin = await requireAdminRole(request)
-if (!admin) {
-return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+if (!admin.authorized) {
+return admin.response
 }
 const { searchParams } = new URL(request.url)
 const provider = searchParams.get('provider')
@@ -78,7 +85,7 @@ return NextResponse.json(
 )
 }
 
-return NextResponse.json({ success: true })
+return NextResponse.json({ success: true }, { headers: PRIVATE_NO_STORE })
 } catch (error) {
 logError('[Admin API Keys API] DELETE error:', error)
 return NextResponse.json(

@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdminRole } from '@/lib/auth-guard';
 import { refreshAnalyticsViews, getRefreshStatus, getAnalyticsRowCounts } from '@/lib/analytics/refresh';
 import { getDB } from '@/lib/db';
+import { error as logError } from '@/lib/logger';
+
+const PRIVATE_NO_STORE = { 'Cache-Control': 'private, no-store' } as const;
 
 // ============================================================================
 // GET /api/admin/analytics/refresh
@@ -12,8 +15,8 @@ import { getDB } from '@/lib/db';
 
 export async function GET(request: NextRequest) {
   const admin = await requireAdminRole(request);
-  if (!admin) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   try {
@@ -32,10 +35,11 @@ export async function GET(request: NextRequest) {
       success: true,
       status,
       row_counts: rowCounts,
-    });
+    }, { headers: PRIVATE_NO_STORE });
   } catch (error) {
+    logError('[Admin Analytics Refresh] GET error:', error);
     return NextResponse.json(
-      { error: 'Internal server error', details: String(error) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }
@@ -43,8 +47,8 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const admin = await requireAdminRole(request);
-  if (!admin) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   try {
@@ -68,10 +72,11 @@ export async function POST(request: NextRequest) {
       refreshed: successCount,
       total: results.length,
       results,
-    });
+    }, { headers: PRIVATE_NO_STORE });
   } catch (error) {
+    logError('[Admin Analytics Refresh] POST error:', error);
     return NextResponse.json(
-      { error: 'Internal server error', details: String(error) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }

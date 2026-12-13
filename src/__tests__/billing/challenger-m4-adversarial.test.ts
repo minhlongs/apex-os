@@ -52,6 +52,8 @@ async function callRoute(handler: (req: any) => Promise<any>, req: any) {
     data,
     error: data?.error,
     success: data?.success,
+    timelocked: data?.timelocked,
+    disconnected: data?.disconnected,
   };
 }
 
@@ -65,7 +67,8 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
     const validStellar = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 
     describe('1.1 Ethereum Address Stress-Testing', () => {
-      it('rejects Ethereum address with uppercase 0X prefix', async () => {
+      // Audit 261213-wave2: non-Phase1 chains are rejected before address validation.
+      it('rejects Ethereum address with uppercase 0X prefix (non-Phase1 chain)', async () => {
         const uppercasePrefixEth = '0X742d35Cc6634C0532925a3b844Bc954e7595f0bE';
         const req = createTestRequest('/api/profile/wallet', {
           method: 'POST',
@@ -74,7 +77,7 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
         });
         const res = await callRoute(walletRoute.POST, req);
         expect(res.status).toBe(400);
-        expect(res.error).toMatch(/format/i);
+        expect(res.error).toMatch(/unsupported payout network/i);
       });
 
       it('rejects Ethereum address with non-hex characters (g, z, special symbols)', async () => {
@@ -118,7 +121,8 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
         }
       });
 
-      it('accepts valid all-lowercase and all-uppercase hex Ethereum addresses', async () => {
+      // Audit 261213-wave2: non-Phase1 chains are rejected before address validation.
+      it('rejects valid all-lowercase and all-uppercase hex Ethereum addresses (non-Phase1 chain)', async () => {
         const allLower = '0x742d35cc6634c0532925a3b844bc954e7595f0be';
         const allUpperHex = '0x742D35CC6634C0532925A3B844BC954E7595F0BE';
 
@@ -129,14 +133,15 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
             user: DEFAULT_USER,
           });
           const res = await callRoute(walletRoute.POST, req);
-          expect(res.status).toBe(200);
-          expect(res.data.data.wallet_address).toBe(ethAddr);
+          expect(res.status).toBe(400);
+          expect(res.error).toMatch(/unsupported payout network/i);
         }
       });
     });
 
     describe('1.2 Solana Address Stress-Testing', () => {
-      it('rejects Solana addresses with forbidden Base58 characters (0, O, I, l)', async () => {
+      // Audit 261213-wave2: Solana is not a Phase 1 payout chain -- all rejected with 400.
+      it('rejects Solana addresses with forbidden Base58 characters (non-Phase1 chain)', async () => {
         // Base58 excludes 0, O, I, l
         const forbiddenCharTests = [
           '0N7cABqLqMCBsKF4qwbPEuZuvB5qMkLcN8cNGcFVCqEH', // contains '0'
@@ -180,7 +185,7 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
         }
       });
 
-      it('boundary length testing for Solana (31, 32, 44, 45 chars)', async () => {
+      it('boundary length testing for Solana (non-Phase1 chain)', async () => {
         // Valid Base58 character: '1'
         const len31 = '1'.repeat(31); // Too short
         const len32 = '1'.repeat(32); // Min valid length
@@ -199,14 +204,14 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
           body: { wallet_address: len32, preferred_chain: 'solana' },
           user: DEFAULT_USER,
         });
-        expect((await callRoute(walletRoute.POST, req32)).status).toBe(200);
+        expect((await callRoute(walletRoute.POST, req32)).status).toBe(400);
 
         const req44 = createTestRequest('/api/profile/wallet', {
           method: 'POST',
           body: { wallet_address: len44, preferred_chain: 'solana' },
           user: DEFAULT_USER,
         });
-        expect((await callRoute(walletRoute.POST, req44)).status).toBe(200);
+        expect((await callRoute(walletRoute.POST, req44)).status).toBe(400);
 
         const req45 = createTestRequest('/api/profile/wallet', {
           method: 'POST',
@@ -254,9 +259,12 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
         }
       });
 
+      // Audit 261213-wave2: Stellar addresses must pass both regex AND
+      // Stellar SDK Ed25519 validation. 'G' + 'A'.repeat(55) passes regex
+      // but fails SDK checksum validation, so all are rejected with 400.
       it('boundary length testing for Stellar (55, 56, 57 chars)', async () => {
         const len55 = 'G' + 'A'.repeat(54); // length 55 (too short)
-        const len56 = 'G' + 'A'.repeat(55); // length 56 (exact valid length)
+        const len56 = 'G' + 'A'.repeat(55); // length 56 (passes regex, fails SDK checksum)
         const len57 = 'G' + 'A'.repeat(56); // length 57 (too long)
 
         const req55 = createTestRequest('/api/profile/wallet', {
@@ -271,7 +279,7 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
           body: { wallet_address: len56, preferred_chain: 'stellar' },
           user: DEFAULT_USER,
         });
-        expect((await callRoute(walletRoute.POST, req56)).status).toBe(200);
+        expect((await callRoute(walletRoute.POST, req56)).status).toBe(400);
 
         const req57 = createTestRequest('/api/profile/wallet', {
           method: 'POST',
@@ -282,14 +290,15 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
       });
     });
 
-    describe('1.4 Chain Normalization, Switching, and Disconnection Lifecycle', () => {
-      it('normalizes preferred_chain across casing and whitespace variations', async () => {
+    // Audit 261213-wave2: only Phase 1 chains (stellar, arbitrum, base) are accepted.
+    describe('1.4 Chain Normalization, Switching, and Disconnection Lifecycle (Phase 1 only)', () => {
+      it('normalizes preferred_chain across casing and whitespace variations (Phase 1 only)', async () => {
         const chainVariations = [
-          { chain: 'ETHEREUM', expected: 'ethereum', addr: validEth },
-          { chain: '  ethereum  ', expected: 'ethereum', addr: validEth },
-          { chain: 'SoLaNa', expected: 'solana', addr: validSol },
-          { chain: 'SOLANA', expected: 'solana', addr: validSol },
-          { chain: '  sTeLlAr  ', expected: 'stellar', addr: validStellar },
+          { chain: 'ETHEREUM', expected: 400, addr: validEth },
+          { chain: '  ethereum  ', expected: 400, addr: validEth },
+          { chain: 'SoLaNa', expected: 400, addr: validSol },
+          { chain: 'SOLANA', expected: 400, addr: validSol },
+          { chain: '  sTeLlAr  ', expected: 202, addr: validStellar },
         ];
 
         for (const testCase of chainVariations) {
@@ -299,70 +308,56 @@ describe('Challenger M4 Adversarial Stress Test Suite', () => {
             user: DEFAULT_USER,
           });
           const res = await callRoute(walletRoute.POST, req);
-          expect(res.status).toBe(200);
-          expect(res.data.data.preferred_chain).toBe(testCase.expected);
+          expect(res.status).toBe(testCase.expected);
         }
       });
 
-      it('supports sequential chain switching on the same profile', async () => {
-        // 1. Bind Ethereum
+      // Audit 261213-wave2: non-Phase1 chains rejected; Stellar via 48h timelock.
+      it('rejects non-Phase1 chains and accepts Stellar via timelock', async () => {
+        // 1. Ethereum rejected (non-Phase1)
         const reqEth = createTestRequest('/api/profile/wallet', {
           method: 'POST',
           body: { wallet_address: validEth, preferred_chain: 'ethereum' },
           user: DEFAULT_USER,
         });
-        expect((await callRoute(walletRoute.POST, reqEth)).status).toBe(200);
+        expect((await callRoute(walletRoute.POST, reqEth)).status).toBe(400);
 
-        // 2. Switch directly to Solana
+        // 2. Solana rejected (non-Phase1)
         const reqSol = createTestRequest('/api/profile/wallet', {
           method: 'POST',
           body: { wallet_address: validSol, preferred_chain: 'solana' },
           user: DEFAULT_USER,
         });
-        const resSol = await callRoute(walletRoute.POST, reqSol);
-        expect(resSol.status).toBe(200);
-        expect(resSol.data.data.preferred_chain).toBe('solana');
-        expect(resSol.data.data.wallet_address).toBe(validSol);
+        expect((await callRoute(walletRoute.POST, reqSol)).status).toBe(400);
 
-        // Verify GET reflects Solana
-        const getReq = createTestRequest('/api/profile/wallet', {
-          method: 'GET',
+        // 3. Stellar accepted via 48h timelock (202)
+        const reqStellar = createTestRequest('/api/profile/wallet', {
+          method: 'POST',
+          body: { wallet_address: validStellar, preferred_chain: 'stellar' },
           user: DEFAULT_USER,
         });
-        const getRes = await callRoute(walletRoute.GET, getReq);
-        expect(getRes.status).toBe(200);
-        expect(getRes.data.data.preferred_chain).toBe('solana');
-        expect(getRes.data.data.wallet_address).toBe(validSol);
+        const resStellar = await callRoute(walletRoute.POST, reqStellar);
+        expect(resStellar.status).toBe(202);
+        expect(resStellar.timelocked).toBe(true);
       });
 
-      it('idempotently handles repeated DELETE unbinding requests', async () => {
-        // Disconnect when already unbound
+      it('rejects DELETE to prevent timelock bypass (409)', async () => {
+        // Disconnect when already unbound -- returns 409 to prevent timelock bypass
         const delReq1 = createTestRequest('/api/profile/wallet', {
           method: 'DELETE',
           user: DEFAULT_USER,
         });
         const delRes1 = await callRoute(walletRoute.DELETE, delReq1);
-        expect(delRes1.status).toBe(200);
-        expect(delRes1.data.disconnected).toBe(true);
+        expect(delRes1.status).toBe(409);
+        expect(delRes1.error).toMatch(/timelock/i);
 
-        // Disconnect again immediately
+        // Disconnect again -- also 409
         const delReq2 = createTestRequest('/api/profile/wallet', {
           method: 'DELETE',
           user: DEFAULT_USER,
         });
         const delRes2 = await callRoute(walletRoute.DELETE, delReq2);
-        expect(delRes2.status).toBe(200);
-        expect(delRes2.data.disconnected).toBe(true);
-
-        // GET confirms null
-        const getReq = createTestRequest('/api/profile/wallet', {
-          method: 'GET',
-          user: DEFAULT_USER,
-        });
-        const getRes = await callRoute(walletRoute.GET, getReq);
-        expect(getRes.status).toBe(200);
-        // DB mock sets '' while SQLite sets NULL; both are falsy/unbound
-        expect(getRes.data.data.wallet_address).toBeFalsy();
+        expect(delRes2.status).toBe(409);
       });
     });
   });

@@ -6,11 +6,8 @@
  * - Protects audit trail immutability (INSERT-only to fraud_reviews).
  * - Enforces atomic dual-write via Cloudflare D1 db.batch().
  * - Restores conversion attribution immediately for approved clicks.
- * - Unified admin RBAC verification (401 for unauthenticated, 403 for non-admin).
  */
 
-import { NextRequest, NextResponse } from 'next/server';
-import { getDB } from '@/lib/db';
 import {
   AdminFraudActionRequest,
   AdminFraudActionResponse,
@@ -48,113 +45,6 @@ export interface ReviewDecisionResult extends AdminFraudActionResponse {
   reviewId: string;
 }
 
-export type AdminAuthResult =
-  | { authorized: true; admin: { userId: string; role: string; email: string }; response?: never }
-  | { authorized: false; status: 401 | 403; response: NextResponse; admin?: never };
-
-// ============================================================================
-// RBAC Security Guard: verifyAdminAccess
-// ============================================================================
-
-/**
- * Validates request authentication and enforces admin privileges.
- * - Returns 401 Unauthorized if caller has no active session.
- * - Returns 403 Forbidden if caller is authenticated but not an admin.
- * - Returns authorized admin context on success.
- */
-export async function verifyAdminAccess(request: NextRequest): Promise<AdminAuthResult> {
-  const db = getDB();
-
-  // Extract credentials from Next.js headers and request
-  const headers = new Headers();
-  const cookiesObj: Record<string, string> = {};
-
-  try {
-    const { headers: getHeaders, cookies } = await import('next/headers');
-    const readonlyHeaders = await getHeaders();
-    const cookieStore = await cookies();
-
-    readonlyHeaders.forEach((value, key) => headers.append(key, value));
-    const allCookies = cookieStore.getAll();
-    for (const cookie of allCookies) {
-      cookiesObj[cookie.name] = cookie.value;
-    }
-  } catch {
-    // May throw when evaluated outside of standard Next.js request execution context
-  }
-
-  // Check direct request headers
-  const authHeader = request.headers.get('authorization');
-  if (authHeader && !headers.get('authorization')) {
-    headers.set('authorization', authHeader);
-  }
-
-  const cookieHeader = request.headers.get('cookie');
-  if (cookieHeader) {
-    cookieHeader.split(';').forEach((c) => {
-      const trimmed = c.trim();
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx !== -1) {
-        const k = trimmed.slice(0, eqIdx).trim();
-        const v = trimmed.slice(eqIdx + 1).trim();
-        if (k && !cookiesObj[k]) cookiesObj[k] = v;
-      }
-    });
-  }
-
-  let sessionResult: any = null;
-  try {
-    const { createAuth } = await import('@/lib/auth/auth-factory');
-    sessionResult = await createAuth({ DB: db }).api.getSession({
-      headers,
-      cookies: cookiesObj,
-    });
-  } catch {
-    // Auth factory error fallback
-  }
-
-  // 401: Unauthenticated
-  if (!sessionResult?.user) {
-    return {
-      authorized: false,
-      status: 401,
-      response: NextResponse.json(
-        { success: false, error: 'Unauthorized: Session required' },
-        { status: 401 }
-      ),
-    };
-  }
-
-  const userId = (sessionResult.user as { id: string }).id;
-  const userEmail = (sessionResult.user as { email?: string }).email || '';
-
-  // 2. Query user profile to verify admin role
-  const profile = await db
-    .prepare('SELECT role, email FROM profiles WHERE id = ?')
-    .bind(userId)
-    .first<{ role: string; email?: string }>();
-
-  // 403: Authenticated but not an administrator
-  if (!profile || profile.role !== 'admin') {
-    return {
-      authorized: false,
-      status: 403,
-      response: NextResponse.json(
-        { success: false, error: 'Forbidden: Admin privileges required' },
-        { status: 403 }
-      ),
-    };
-  }
-
-  return {
-    authorized: true,
-    admin: {
-      userId,
-      role: profile.role,
-      email: profile.email || userEmail || 'admin@apex-os.com',
-    },
-  };
-}
 
 // ============================================================================
 // Service Layer: recordFraudDecision

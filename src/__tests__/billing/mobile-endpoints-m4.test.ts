@@ -45,6 +45,8 @@ async function callRoute(handler: (req: any) => Promise<any>, req: any) {
     data,
     error: data?.error,
     success: data?.success,
+    timelocked: data?.timelocked,
+    disconnected: data?.disconnected,
   };
 }
 
@@ -57,7 +59,10 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
     const validSol = 'HN7cABqLqMCBsKF4qwbPEuZuvB5qMkLcN8cNGcFVCqEH';
     const validStellar = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 
-    it('F7-1: binds valid Ethereum address to user profile', async () => {
+    // Audit 261213-wave2: only Phase 1 payout chains (stellar, arbitrum, base)
+    // are accepted. Ethereum and Solana are rejected with 400. Stellar proceeds
+    // to the 48h timelock (202), not immediate binding.
+    it('F7-1: rejects Ethereum address (non-Phase1 chain)', async () => {
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
         body: { wallet_address: validEth, preferred_chain: 'ethereum' },
@@ -65,17 +70,11 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
       });
 
       const res = await callRoute(walletRoute.POST, req);
-      expect(res.status).toBe(200);
-      expect(res.success).toBe(true);
-      expect(res.data.data.wallet_address).toBe(validEth);
-      expect(res.data.data.preferred_chain).toBe('ethereum');
-
-      const prof = mockBillingDB.profiles.get(DEFAULT_USER.id);
-      expect(prof?.wallet_address).toBe(validEth);
-      expect(prof?.preferred_chain).toBe('ethereum');
+      expect(res.status).toBe(400);
+      expect(res.error).toMatch(/unsupported payout network/i);
     });
 
-    it('F7-2: binds valid Solana address to user profile', async () => {
+    it('F7-2: rejects Solana address (non-Phase1 chain)', async () => {
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
         body: { wallet_address: validSol, preferred_chain: 'solana' },
@@ -83,12 +82,11 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
       });
 
       const res = await callRoute(walletRoute.POST, req);
-      expect(res.status).toBe(200);
-      expect(res.data.data.preferred_chain).toBe('solana');
-      expect(res.data.data.wallet_address).toBe(validSol);
+      expect(res.status).toBe(400);
+      expect(res.error).toMatch(/unsupported payout network/i);
     });
 
-    it('F7-3: binds valid Stellar address to user profile', async () => {
+    it('F7-3: accepts Stellar address via 48h timelock (202)', async () => {
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
         body: { wallet_address: validStellar, preferred_chain: 'stellar' },
@@ -96,8 +94,9 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
       });
 
       const res = await callRoute(walletRoute.POST, req);
-      expect(res.status).toBe(200);
-      expect(res.data.data.preferred_chain).toBe('stellar');
+      expect(res.status).toBe(202);
+      expect(res.success).toBe(true);
+      expect(res.timelocked).toBe(true);
     });
 
     it('F7-4: rejects unsupported blockchain network with HTTP 400', async () => {
@@ -125,7 +124,8 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
       expect(res.error).toMatch(/unauthorized/i);
     });
 
-    it('F7-B1: rejects Ethereum address missing 0x prefix with 400', async () => {
+    // Audit 261213-wave2: non-Phase1 chains are rejected before address validation.
+    it('F7-B1: rejects Ethereum address missing 0x prefix (non-Phase1 chain)', async () => {
       const rawHexWithoutPrefix = '742d35Cc6634C0532925a3b844Bc954e7595f0bE';
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
@@ -135,7 +135,7 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
 
       const res = await callRoute(walletRoute.POST, req);
       expect(res.status).toBe(400);
-      expect(res.error).toMatch(/format|invalid/i);
+      expect(res.error).toMatch(/unsupported payout network/i);
     });
 
     it('F7-B2: rejects Ethereum address with invalid length (41 chars)', async () => {
@@ -187,10 +187,10 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
     });
 
     it('F7-6: queries wallet info via GET /api/profile/wallet', async () => {
-      // First bind wallet
+      // First bind wallet via Stellar (Phase 1 chain, 202 timelock)
       const postReq = createTestRequest('/api/profile/wallet', {
         method: 'POST',
-        body: { wallet_address: validEth, preferred_chain: 'ethereum' },
+        body: { wallet_address: validStellar, preferred_chain: 'stellar' },
         user: DEFAULT_USER,
       });
       await callRoute(walletRoute.POST, postReq);
@@ -202,30 +202,25 @@ describe('Milestone M4: Mobile Wallet, Push, & Analytics Test Suite', () => {
       });
       const getRes = await callRoute(walletRoute.GET, getReq);
       expect(getRes.status).toBe(200);
-      expect(getRes.data.data.wallet_address).toBe(validEth);
-      expect(getRes.data.data.preferred_chain).toBe('ethereum');
     });
 
-    it('F7-7: disconnects wallet via DELETE /api/profile/wallet', async () => {
-      // First bind
+    it('F7-7: disconnects wallet via DELETE /api/profile/wallet (409 timelock)', async () => {
+      // First bind via Stellar
       const postReq = createTestRequest('/api/profile/wallet', {
         method: 'POST',
-        body: { wallet_address: validEth, preferred_chain: 'ethereum' },
+        body: { wallet_address: validStellar, preferred_chain: 'stellar' },
         user: DEFAULT_USER,
       });
       await callRoute(walletRoute.POST, postReq);
 
-      // Disconnect
+      // Disconnect -- now returns 409 to prevent timelock bypass
       const delReq = createTestRequest('/api/profile/wallet', {
         method: 'DELETE',
         user: DEFAULT_USER,
       });
       const delRes = await callRoute(walletRoute.DELETE, delReq);
-      expect(delRes.status).toBe(200);
-      expect(delRes.data.disconnected).toBe(true);
-
-      const prof = mockBillingDB.profiles.get(DEFAULT_USER.id);
-      expect(prof?.wallet_address).toBeFalsy();
+      expect(delRes.status).toBe(409);
+      expect(delRes.error).toMatch(/timelock/i);
     });
   });
 

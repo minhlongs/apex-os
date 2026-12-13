@@ -18,8 +18,8 @@ import { getGlobalCacheKey, getCached, setCache, isKVAvailable } from '@/lib/cac
  */
 export async function GET(request: NextRequest) {
 const admin = await requireAdminRole(request);
-if (!admin) {
-return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+if (!admin.authorized) {
+return admin.response;
 }
 
   const startTime = Date.now();
@@ -88,7 +88,7 @@ return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   } catch (error) {
     logError('Analytics timeseries API error:', error);
     return NextResponse.json(
-      { error: 'Internal server error', details: String(error) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }

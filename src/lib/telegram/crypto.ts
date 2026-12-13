@@ -3,9 +3,12 @@
  *
  * Edge-Compatible Telegram WebApp initData & Login Verification Service
  * Uses Web Crypto SubtleCrypto for HMAC-SHA256 cryptographic verification,
- * replay attack prevention (24h window), and Telegram payload extraction.
+ * auth_date freshness enforcement, durable single-use replay dedup, and
+ * Telegram payload extraction.
  */
 
+import type { D1Database } from '@/lib/db';
+import { error as logError, warn as logWarn } from '@/lib/logger';
 import type {
   TelegramUserPayload,
   ParsedTelegramInitData,
@@ -336,5 +339,244 @@ export async function verifyTelegramInitData(
       isValid: false,
       error: err instanceof Error ? err.message : 'Unknown validation error',
     };
+  }
+}
+
+// ============================================================================
+// Durable initData replay dedup (audit 261213-wave2)
+// ============================================================================
+//
+// `verifyTelegramInitData` only enforces auth_date *freshness*: a captured
+// initData blob stays cryptographically valid for its whole 24h window, so an
+// attacker who observes one login payload can replay it to mint fresh sessions
+// (and, historically, to re-bind a payout wallet) indefinitely.
+//
+// The verified `hash` field is Telegram's own signature over the alphabetically
+// sorted initData parameters, so it is the canonical identity of the payload:
+// two byte-different but semantically identical initData strings (reordered
+// params, extra whitespace in the raw query string) produce the same hash, and
+// any parameter change produces a different one. Claiming that hash exactly
+// once therefore dedups replays without depending on raw-string equality.
+//
+// Storage decision:
+//   1. Cloudflare KV when bound -- `KV.add()` is an atomic compare-and-set with
+//      native TTL, which is the cheapest correct primitive.
+//   2. D1 otherwise -- `INSERT OR IGNORE` against a PRIMARY KEY is atomic
+//      across Worker isolates and durable across restarts. The Telegram route
+//      already hard-requires the D1 binding, so this is always reachable in
+//      production.
+//   3. Neither available -> the claim is *not* proven, and the caller must
+//      reject. This control fails closed rather than degrading to "allow".
+//
+// Known limits:
+//   - D1 claims are purged lazily (once per process per database) rather than
+//     by a scheduled job; a long-idle database can retain rows past the TTL.
+//     Rows are bounded by unique-logins-per-24h, so this is size debt, not a
+//     correctness gap.
+//   - KV is best-effort: a KV outage falls through to D1 rather than to "allow".
+//   - The claim is consumed before the request's side effects complete; the
+//     route releases it on an unexpected 500 so a transient fault does not lock
+//     a legitimate user out for the full window.
+
+/** Matches the initData freshness window enforced by `verifyTelegramInitData`. */
+export const TELEGRAM_INITDATA_REPLAY_TTL_SECONDS = 24 * 60 * 60;
+
+export const TELEGRAM_INITDATA_NONCE_TABLE = 'telegram_initdata_nonces';
+
+export type TelegramInitDataClaimReason =
+  | 'FIRST_USE'
+  | 'REPLAY_DETECTED'
+  | 'STORE_UNAVAILABLE';
+
+export interface TelegramInitDataClaimResult {
+  claimed: boolean;
+  reason: TelegramInitDataClaimReason;
+}
+
+interface MinimalKVNamespace {
+  add?(key: string, value: string, options?: { expirationTtl?: number }): Promise<boolean>;
+  delete?(key: string): Promise<void>;
+}
+
+function getTelegramReplayKV(): MinimalKVNamespace | null {
+  const kv = (globalThis as { KV?: unknown }).KV as MinimalKVNamespace | undefined;
+  if (!kv || typeof kv.add !== 'function') {
+    return null;
+  }
+  return kv;
+}
+
+function buildTelegramNonceKVKey(nonceKey: string): string {
+  return `telegram:initdata:${nonceKey}`;
+}
+
+/**
+ * Derives the single-use replay key for a verified initData payload.
+ *
+ * @param verifiedHash - the `hash` field of a successfully verified initData
+ *   payload (Telegram's HMAC over the sorted data-check-string).
+ */
+export function buildTelegramInitDataNonceKey(verifiedHash: string): string {
+  return String(verifiedHash ?? '').trim().toLowerCase();
+}
+
+const nonceSchemaInitPromises = new WeakMap<object, Promise<void>>();
+
+async function ensureTelegramNonceSchema(db: D1Database): Promise<void> {
+  const existingInit = nonceSchemaInitPromises.get(db);
+  if (existingInit) {
+    await existingInit;
+    return;
+  }
+
+  const initTask = (async () => {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS ${TELEGRAM_INITDATA_NONCE_TABLE} (
+          nonce_key TEXT PRIMARY KEY,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )`
+      )
+      .bind()
+      .run();
+
+    // Lazy TTL purge: claims older than the freshness window can no longer be
+    // replayed (the payload itself is rejected as expired), so they are safe to
+    // drop. Best-effort -- a purge failure must not block a legitimate login.
+    try {
+      await db
+        .prepare(
+          `DELETE FROM ${TELEGRAM_INITDATA_NONCE_TABLE} WHERE created_at < datetime('now', ?)`
+        )
+        .bind(`-${TELEGRAM_INITDATA_REPLAY_TTL_SECONDS} seconds`)
+        .run();
+    } catch {
+      // Ignore: purging is housekeeping, not a security boundary.
+    }
+  })();
+
+  nonceSchemaInitPromises.set(db, initTask);
+  try {
+    await initTask;
+  } catch (err) {
+    nonceSchemaInitPromises.delete(db);
+    throw err;
+  }
+}
+
+/**
+ * Atomically claims a verified initData payload as single-use.
+ *
+ * @returns `{ claimed: true, reason: 'FIRST_USE' }` when this is the first use,
+ *   `{ claimed: false, reason: 'REPLAY_DETECTED' }` when the payload was already
+ *   consumed, and `{ claimed: false, reason: 'STORE_UNAVAILABLE' }` when no
+ *   store could prove the claim (callers must fail closed).
+ */
+export async function claimTelegramInitDataNonce(
+  nonceKey: string,
+  options: { db?: D1Database | null; ttlSeconds?: number } = {}
+): Promise<TelegramInitDataClaimResult> {
+  const normalizedKey = buildTelegramInitDataNonceKey(nonceKey);
+  if (!normalizedKey) {
+    return { claimed: false, reason: 'STORE_UNAVAILABLE' };
+  }
+
+  const ttlSeconds = options.ttlSeconds ?? TELEGRAM_INITDATA_REPLAY_TTL_SECONDS;
+
+  // 1. KV compare-and-set (atomic, TTL-native).
+  const kv = getTelegramReplayKV();
+  if (kv) {
+    try {
+      const added = await kv.add!(
+        buildTelegramNonceKVKey(normalizedKey),
+        '1',
+        { expirationTtl: ttlSeconds }
+      );
+      if (added) {
+        return { claimed: true, reason: 'FIRST_USE' };
+      }
+      logWarn('[TelegramCrypto] initData replay detected in KV');
+      return { claimed: false, reason: 'REPLAY_DETECTED' };
+    } catch (err) {
+      // KV unavailable/erroring: fall through to the durable D1 claim rather
+      // than failing open.
+      logError('[TelegramCrypto] KV replay claim failed, falling back to D1:', err);
+    }
+  }
+
+  // 2. Durable D1 claim.
+  const db = options.db;
+  if (!db) {
+    logError('[TelegramCrypto] No replay store available (fail-closed)');
+    return { claimed: false, reason: 'STORE_UNAVAILABLE' };
+  }
+
+  try {
+    await ensureTelegramNonceSchema(db);
+    const result = await db
+      .prepare(
+        `INSERT OR IGNORE INTO ${TELEGRAM_INITDATA_NONCE_TABLE} (nonce_key) VALUES (?)`
+      )
+      .bind(normalizedKey)
+      .run();
+
+    const changes = result?.meta?.changes;
+    if (changes === 1) {
+      return { claimed: true, reason: 'FIRST_USE' };
+    }
+    if (changes === 0) {
+      logWarn('[TelegramCrypto] initData replay detected in D1');
+      return { claimed: false, reason: 'REPLAY_DETECTED' };
+    }
+    // A D1 result without an explicit change count cannot prove the claim was
+    // recorded; treat it as unavailable rather than risk double-processing.
+    logError(
+      '[TelegramCrypto] D1 nonce claim returned no change count (fail-closed)'
+    );
+    return { claimed: false, reason: 'STORE_UNAVAILABLE' };
+  } catch (err) {
+    logError('[TelegramCrypto] D1 nonce claim failed (fail-closed):', err);
+    return { claimed: false, reason: 'STORE_UNAVAILABLE' };
+  }
+}
+
+/**
+ * Releases a previously claimed initData nonce (best-effort).
+ *
+ * Only used when request processing failed *after* the claim, so the legitimate
+ * user's still-valid initData is not burned for the whole freshness window.
+ */
+export async function releaseTelegramInitDataNonce(
+  nonceKey: string,
+  options: { db?: D1Database | null } = {}
+): Promise<void> {
+  const normalizedKey = buildTelegramInitDataNonceKey(nonceKey);
+  if (!normalizedKey) {
+    return;
+  }
+
+  const kv = getTelegramReplayKV();
+  if (kv && typeof kv.delete === 'function') {
+    try {
+      await kv.delete(buildTelegramNonceKVKey(normalizedKey));
+    } catch (err) {
+      logError('[TelegramCrypto] KV nonce release failed:', err);
+    }
+  }
+
+  const db = options.db;
+  if (!db) {
+    return;
+  }
+
+  try {
+    await db
+      .prepare(
+        `DELETE FROM ${TELEGRAM_INITDATA_NONCE_TABLE} WHERE nonce_key = ?`
+      )
+      .bind(normalizedKey)
+      .run();
+  } catch (err) {
+    logError('[TelegramCrypto] D1 nonce release failed:', err);
   }
 }

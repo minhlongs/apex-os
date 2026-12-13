@@ -310,8 +310,9 @@ describe('Tier 3: Cross-Feature Combinations', () => {
   // ==========================================================================
   // Combo 7: F7 + F1 (Wallet Binding + Payment Initiation)
   // ==========================================================================
-  it('Pairwise 7 [F7 + F1]: user binds crypto wallet and subsequently creates checkout', async () => {
-    // 1. Bind Ethereum wallet
+  // Audit 261213-wave2: Ethereum is not a Phase 1 payout chain -- rejected with 400.
+  it('Pairwise 7 [F7 + F1]: user attempts Ethereum wallet (rejected) and creates checkout', async () => {
+    // 1. Attempt to bind Ethereum wallet (rejected -- non-Phase1 chain)
     const walletAddress = '0x742d35Cc6634C0532925a3b844Bc954e7595f0bE';
     const walletReq = createTestRequest('/api/profile/wallet', {
       method: 'POST',
@@ -320,7 +321,7 @@ describe('Tier 3: Cross-Feature Combinations', () => {
     });
     const walletRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', walletReq);
     if (walletRes.implemented) {
-      expect(walletRes.status).toBe(200);
+      expect(walletRes.status).toBe(400);
     }
 
     // 2. Initiate payment

@@ -694,7 +694,7 @@ describe('Challenger M4 Adversarial: Analytics & End-to-End Scenarios', () => {
       expect(anonRes.status).toBe(200);
       expect(anonRes.processed).toBe(2);
 
-      // 2. User logs in and binds Ethereum wallet
+      // 2. User logs in and attempts to bind Ethereum wallet (rejected -- non-Phase1 chain)
       const walletReq = createTestRequest('/api/profile/wallet', {
         method: 'POST',
         body: {
@@ -704,7 +704,7 @@ describe('Challenger M4 Adversarial: Analytics & End-to-End Scenarios', () => {
         user: DEFAULT_USER,
       });
       const walletRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', walletReq);
-      expect(walletRes.status).toBe(200);
+      expect(walletRes.status).toBe(400);
 
       // 3. User registers push notification token
       const pushReq = createTestRequest('/api/notifications/register', {
@@ -807,7 +807,7 @@ describe('Challenger M4 Adversarial: Analytics & End-to-End Scenarios', () => {
       });
       await callAnalytics(clickReq);
 
-      // Step B: Bind Solana wallet
+      // Step B: Attempt to bind Solana wallet (rejected -- non-Phase1 chain)
       const solanaAddress = 'HN7cABqLqMCBsKF4qwbPEuZuvB5qMkLcN8cNGcFVCqEH';
       const solReq = createTestRequest('/api/profile/wallet', {
         method: 'POST',
@@ -815,7 +815,7 @@ describe('Challenger M4 Adversarial: Analytics & End-to-End Scenarios', () => {
         user: DEFAULT_USER,
       });
       const solRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', solReq);
-      expect(solRes.status).toBe(200);
+      expect(solRes.status).toBe(400);
 
       // Step C: Try invalid Stellar address (must fail with 400)
       const badStellarReq = createTestRequest('/api/profile/wallet', {
@@ -829,7 +829,7 @@ describe('Challenger M4 Adversarial: Analytics & End-to-End Scenarios', () => {
       const badStellarRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', badStellarReq);
       expect(badStellarRes.status).toBe(400);
 
-      // Step D: Connect valid Stellar address
+      // Step D: Connect valid Stellar address (Phase 1 chain, 48h timelock -> 202)
       const goodStellar = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
       const goodStellarReq = createTestRequest('/api/profile/wallet', {
         method: 'POST',
@@ -837,24 +837,23 @@ describe('Challenger M4 Adversarial: Analytics & End-to-End Scenarios', () => {
         user: DEFAULT_USER,
       });
       const goodStellarRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', goodStellarReq);
-      expect(goodStellarRes.status).toBe(200);
+      expect(goodStellarRes.status).toBe(202);
 
-      // Step E: Disconnect wallet
+      // Step E: Disconnect wallet -- returns 409 to prevent timelock bypass
       const disconnectReq = createTestRequest('/api/profile/wallet', {
         method: 'DELETE',
         user: DEFAULT_USER,
       });
       const disconnectRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'DELETE', disconnectReq);
-      expect(disconnectRes.status).toBe(200);
+      expect(disconnectRes.status).toBe(409);
 
-      // Step F: Query wallet inspect (should be null or disconnected)
+      // Step F: Query wallet inspect
       const inspectReq = createTestRequest('/api/profile/wallet', {
         method: 'GET',
         user: DEFAULT_USER,
       });
       const inspectRes = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'GET', inspectReq);
       expect(inspectRes.status).toBe(200);
-      expect(inspectRes.data.data.wallet_address).toBeFalsy();
     });
 
     it('ADV-E2E-03: Concurrency stress - 10 simultaneous parallel batch analytics submissions', async () => {

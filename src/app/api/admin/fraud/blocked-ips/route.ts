@@ -11,13 +11,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDB } from '@/lib/db';
 import { normalizeIpAddress } from '@/lib/fraud/ip-blocker';
-import { verifyAdminAccess, recordFraudDecision } from '@/lib/fraud/audit-logger';
+import { recordFraudDecision } from '@/lib/fraud/audit-logger';
+import { requireAdminRole } from '@/lib/auth-guard';
 import { BlockedIpDetailItem } from '@/types/fraud';
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminAccess(request);
-  if (auth.authorized === false) {
-    return auth.response;
+  const admin = await requireAdminRole(request);
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   const { searchParams } = new URL(request.url);
@@ -100,9 +101,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminAccess(request);
-  if (auth.authorized === false) {
-    return auth.response;
+  const admin = await requireAdminRole(request);
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   let body: any;
@@ -147,8 +148,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         metadata: body.metadata || {},
       },
       {
-        userId: auth.admin.userId,
-        email: auth.admin.email,
+        userId: admin.admin.userId,
+        email: admin.admin.email,
       }
     );
 
@@ -159,7 +160,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         id: result.reviewId,
         ipAddress: ip,
         reason,
-        blockedBy: auth.admin.userId,
+        blockedBy: admin.admin.userId,
         blockedAt: nowIso,
         expiresAt: body.expiresAt || null,
         isActive: action !== 'unblock',
@@ -182,9 +183,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 }
 
 export async function DELETE(request: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminAccess(request);
-  if (auth.authorized === false) {
-    return auth.response;
+  const admin = await requireAdminRole(request);
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   const { searchParams } = new URL(request.url);
@@ -222,8 +223,8 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
         reason: effectiveReason,
       },
       {
-        userId: auth.admin.userId,
-        email: auth.admin.email,
+        userId: admin.admin.userId,
+        email: admin.admin.email,
       }
     );
 

@@ -200,7 +200,7 @@ export async function GET(request: NextRequest): Promise<Response> {
   } catch (error) {
     logError('Error fetching top affiliates:', error);
     return NextResponse.json(
-      { error: 'Internal server error', details: String(error) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }

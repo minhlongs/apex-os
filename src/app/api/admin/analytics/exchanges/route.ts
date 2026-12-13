@@ -17,8 +17,8 @@ import { getDB } from '@/lib/db';
 
 export async function GET(request: NextRequest) {
   const admin = await requireAdminRole(request);
-  if (!admin) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   const startTime = Date.now();
@@ -114,7 +114,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     return NextResponse.json(
-      { error: 'Internal server error', details: String(error) },
+      { error: 'Internal server error' },
       { status: 500 }
     );
   }

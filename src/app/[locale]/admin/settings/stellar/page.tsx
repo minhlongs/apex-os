@@ -3,6 +3,7 @@
  * Server component with admin authentication
  */
 
+import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { NextIntlClientProvider } from 'next-intl';
 import { getMessages } from 'next-intl/server';
@@ -30,14 +31,16 @@ export default async function AdminStellarSettingsPage({
 }) {
   const { locale } = await params;
 
-  // Verify admin role
-  const admin = await requireAdmin();
+  // Verify admin role (canonical guard; audit 261213-wave2). The page runs
+  // inside a request context, so next/headers is available here.
+  const requestHeaders = await headers();
+  const admin = await requireAdmin(requestHeaders as unknown as Request);
   if (!admin) {
     redirect(`/${locale}/login?redirect=/${locale}/admin/settings/stellar`);
   }
 
   // Fetch settings and health
-  const settingsResult = await getStellarSettings();
+  const settingsResult = await getStellarSettings(requestHeaders as unknown as Request);
   const usdcInfo = await getUSDCInfo(settingsResult.config.network);
 
   const messages = await getMessages({ locale });

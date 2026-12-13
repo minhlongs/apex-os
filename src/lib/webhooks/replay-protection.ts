@@ -7,6 +7,8 @@ import { error as logError, warn as logWarn, info as logInfo } from '@/lib/logge
  * from retries or malicious replay attacks.
  */
 
+import type { D1Database } from '@/lib/db';
+
 // 24 hours in seconds
 export const REPLAY_PROTECTION_TTL = 24 * 60 * 60;
 
@@ -159,6 +161,136 @@ export async function checkAndMarkWebhook(
   } catch (error) {
     logError('[ReplayProtection] Error in check-and-mark:', error);
     return true; // Fail open on errors
+  }
+}
+
+/**
+ * ---------------------------------------------------------------------------
+ * D1-backed durable nonce store (audit 261213-wave2)
+ * ---------------------------------------------------------------------------
+ *
+ * Decision record: KV (`globalThis.KV`) is best-effort on this deployment.
+ * The binding exists in wrangler.jsonc, but KV reads can fail open, and
+ * local/dev runtimes may not have the binding at all -- the previous
+ * `isWebhookReplay` check degraded to "allow everything" when KV was
+ * unreachable. D1 is the strongest durable store reachable from every
+ * exchange webhook request path (the routes already hard-require the DB
+ * binding), so replay claims are made here with `INSERT OR IGNORE` against a
+ * PRIMARY KEY: atomic across Workers isolates, durable across restarts, and
+ * fail-closed (a claim that cannot be proven is treated as a replay).
+ *
+ * Limits:
+ * - Claims are never expired; `webhook_replay_nonces` grows with traffic and
+ *   needs a periodic purge (rows older than REPLAY_PROTECTION_TTL) to stay
+ *   small. Until a purge job exists, this is documented debt, not a leak of
+ *   correctness.
+ * - A claim consumed for an event that is later skipped (no matching deal)
+ *   is not retried; exchange deliveries that receive HTTP 200 are not
+ *   re-sent by the provider, so this matches provider semantics.
+ */
+
+export const WEBHOOK_NONCE_TABLE = 'webhook_replay_nonces';
+
+const nonceSchemaInitPromises = new WeakMap<object, Promise<void>>();
+
+export async function ensureWebhookNonceSchema(db: D1Database): Promise<void> {
+  const existingInit = nonceSchemaInitPromises.get(db);
+  if (existingInit) {
+    await existingInit;
+    return;
+  }
+
+  const initTask = (async () => {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS ${WEBHOOK_NONCE_TABLE} (
+          source TEXT NOT NULL,
+          nonce_key TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          PRIMARY KEY (source, nonce_key)
+        )`
+      )
+      .bind()
+      .run();
+  })();
+
+  nonceSchemaInitPromises.set(db, initTask);
+  try {
+    await initTask;
+  } catch (err) {
+    nonceSchemaInitPromises.delete(db);
+    throw err;
+  }
+}
+
+/**
+ * Atomically claim a webhook nonce in D1.
+ *
+ * @returns true if this is the first claim (process the event),
+ *          false if the nonce was already claimed (replay) or the claim
+ *          could not be proven durable (fail-closed).
+ */
+export async function claimWebhookNonce(
+  db: D1Database,
+  source: string,
+  nonceKey: string
+): Promise<boolean> {
+  if (!db || !source || !nonceKey) {
+    return false;
+  }
+
+  try {
+    await ensureWebhookNonceSchema(db);
+    const result = await db
+      .prepare(
+        `INSERT OR IGNORE INTO ${WEBHOOK_NONCE_TABLE} (source, nonce_key) VALUES (?, ?)`
+      )
+      .bind(source, nonceKey)
+      .run();
+
+    const changes = result?.meta?.changes;
+    if (changes === 1) {
+      return true;
+    }
+    if (changes === 0) {
+      logWarn(`[ReplayProtection] Durable replay detected: ${source} ${nonceKey}`);
+    } else {
+      // A D1 result without an explicit changes count cannot prove the claim
+      // was recorded; treat it as a replay rather than risk double-processing.
+      logError(
+        `[ReplayProtection] D1 nonce claim returned no changes count (fail-closed): ${source} ${nonceKey}`
+      );
+    }
+    return false;
+  } catch (error) {
+    logError('[ReplayProtection] D1 nonce claim failed (fail-closed):', error);
+    return false;
+  }
+}
+
+/**
+ * Release a previously claimed nonce (best-effort).
+ *
+ * Used when processing fails after the claim so the exchange's retry can
+ * reprocess the event instead of being permanently rejected as a replay.
+ */
+export async function releaseWebhookNonce(
+  db: D1Database,
+  source: string,
+  nonceKey: string
+): Promise<void> {
+  if (!db || !source || !nonceKey) {
+    return;
+  }
+  try {
+    await db
+      .prepare(
+        `DELETE FROM ${WEBHOOK_NONCE_TABLE} WHERE source = ? AND nonce_key = ?`
+      )
+      .bind(source, nonceKey)
+      .run();
+  } catch (error) {
+    logError('[ReplayProtection] D1 nonce release failed:', error);
   }
 }
 

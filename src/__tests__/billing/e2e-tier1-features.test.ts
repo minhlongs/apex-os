@@ -1020,7 +1020,12 @@ describe('Tier 1: Feature Coverage', () => {
   // F7: Wallet Address Validation & Association (POST /api/profile/wallet)
   // ==========================================================================
   describe('F7: Wallet Address Validation & Association (POST /api/profile/wallet)', () => {
-    it('F7-1: binds valid Ethereum address (0x + 40 hex) to user profile', async () => {
+    // Audit 261213-wave2: every payout-wallet write now goes through the
+    // 48-hour timelock (proposeTimelockedWalletChange). The route no longer
+    // binds a wallet immediately; it returns 202 with a pending timelock.
+    // Phase 1 payout chains are stellar, arbitrum, base -- ethereum and
+    // solana are rejected with 400 before the timelock is reached.
+    it('F7-1: accepts valid Ethereum address for timelock proposal (Phase 1: 400 for non-payout chain)', async () => {
       const validEth = '0x742d35Cc6634C0532925a3b844Bc954e7595f0bE';
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
@@ -1030,15 +1035,14 @@ describe('Tier 1: Feature Coverage', () => {
 
       const res = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', req);
       if (res.implemented) {
-        expect(res.status).toBe(200);
-        expect(res.data.success).toBe(true);
-        expect(res.data.data.wallet_address).toBe(validEth);
+        // Ethereum is not a Phase 1 payout chain -- rejected with 400
+        expect(res.status).toBe(400);
       } else {
         expect(res.status).toBe(501);
       }
     });
 
-    it('F7-2: binds valid Solana base58 address to user profile', async () => {
+    it('F7-2: accepts valid Solana address for timelock proposal (Phase 1: 400 for non-payout chain)', async () => {
       const validSol = 'HN7cABqLqMCBsKF4qwbPEuZuvB5qMkLcN8cNGcFVCqEH';
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
@@ -1048,16 +1052,14 @@ describe('Tier 1: Feature Coverage', () => {
 
       const res = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', req);
       if (res.implemented) {
-        expect(res.status).toBe(200);
-        expect(res.data.data.preferred_chain).toBe('solana');
+        // Solana is not a Phase 1 payout chain -- rejected with 400
+        expect(res.status).toBe(400);
       } else {
         expect(res.status).toBe(501);
       }
     });
 
-    it('F7-3: binds valid Stellar address (G + 55 base32) to user profile', async () => {
-      const validStellar = 'GBZXP4SZQ3X3Q772M3T6W2V6L7Y3G6M2N7O4Q5R6S7T8U9V0W1X2Y3Z4';
-      // Standard 56-char Stellar pubkey
+    it('F7-3: accepts valid Stellar address for timelock proposal (202 with pending unlock)', async () => {
       const standardStellar = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
       const req = createTestRequest('/api/profile/wallet', {
         method: 'POST',
@@ -1067,8 +1069,10 @@ describe('Tier 1: Feature Coverage', () => {
 
       const res = await dispatchRoute('src/app/api/profile/wallet/route.ts', 'POST', req);
       if (res.implemented) {
-        expect(res.status).toBe(200);
-        expect(res.data.data.preferred_chain).toBe('stellar');
+        // Stellar is a Phase 1 payout chain -- 202 timelock proposal
+        expect(res.status).toBe(202);
+        expect(res.data.success).toBe(true);
+        expect(res.data.timelocked).toBe(true);
       } else {
         expect(res.status).toBe(501);
       }

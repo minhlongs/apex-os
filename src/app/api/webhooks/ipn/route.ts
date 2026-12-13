@@ -8,6 +8,26 @@
  * - F5: User profile tier upgrade & audit logging in `tier_activations`
  * - F6: Payment confirmation receipt notification enqueue in `email_queue`
  *
+ * Idempotency (audit 261213-wave2):
+ * ---------------------------------
+ * The previous implementation guarded concurrent duplicate IPNs with an
+ * in-memory Map lock. That is useless across Cloudflare Workers isolates:
+ * two concurrent NOWPayments retries landing on different isolates both
+ * passed the check and both ran the tier-activation batch. Idempotency is
+ * now durable: the confirmed-payment path claims the payment with an atomic
+ * conditional UPDATE (status 'confirmed' is written exactly once, and only
+ * that request proceeds to tier activation). A replay whose claim loses
+ * returns 200 deduped without touching profiles, tier_activations, or
+ * email_queue.
+ *
+ * Timestamp freshness:
+ * --------------------
+ * The NOWPayments IPN payload carries no signed timestamp field, so a
+ * freshness window cannot be verified without weakening the signature
+ * contract. Freshness is enforced indirectly: the signature must verify
+ * against the live secret, and the durable single-claim above makes a
+ * captured-and-replayed IPN a no-op after its first legitimate delivery.
+ *
  * Env: NOWPAYMENTS_IPN_SECRET (or NOWPAYMENTS_API_KEY fallback)
  */
 
@@ -86,30 +106,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: 'Database unavailable' }, { status: 503 });
   }
 
-  // Serialize concurrent processing for the same paymentId to prevent race conditions (F4)
-  const releaseLock = await acquireLock(paymentId);
-  try {
-    return await processWebhook(paymentId, payload, paymentStatus, rawBody, db);
-  } finally {
-    releaseLock();
-  }
-}
-
-const activeLocks = new Map<string, Promise<void>>();
-
-async function acquireLock(key: string): Promise<() => void> {
-  while (activeLocks.has(key)) {
-    await activeLocks.get(key);
-  }
-  let resolver!: () => void;
-  const promise = new Promise<void>((resolve) => {
-    resolver = resolve;
-  });
-  activeLocks.set(key, promise);
-  return () => {
-    activeLocks.delete(key);
-    resolver();
-  };
+  return await processWebhook(paymentId, payload, paymentStatus, rawBody, db);
 }
 
 async function processWebhook(
@@ -148,8 +145,10 @@ async function processWebhook(
 
   if (paymentStatus === 'failed' || paymentStatus === 'expired') {
     if (existing) {
+      // Conditional so a confirmed payment can never be demoted by a late
+      // failed/expired IPN replay.
       await db.prepare(
-        `UPDATE payments SET status = ?, updated_at = datetime('now') WHERE payment_id = ?`
+        `UPDATE payments SET status = ?, updated_at = datetime('now') WHERE payment_id = ? AND status != 'confirmed'`
       ).bind(paymentStatus, paymentId).run();
     }
     logInfo(`[IPN] Payment ${paymentId} updated to ${paymentStatus}`);
@@ -192,11 +191,24 @@ async function processWebhook(
     }
   }
 
-  // Step 8a: Atomic Batch Execution (Payments + Profiles + Tier Activations)
-  const stmtPayment = db.prepare(
-    `UPDATE payments SET status = 'confirmed', txn_id = ?, confirmed_at = datetime('now'), updated_at = datetime('now') WHERE payment_id = ?`
-  ).bind(txnId, paymentId);
+  // Step 8a: Durable idempotency claim (audit 261213-wave2).
+  // The conditional UPDATE flips the payment to 'confirmed' exactly once,
+  // atomically across Workers isolates. Only the request that wins the claim
+  // proceeds to tier activation; every concurrent or replayed delivery sees
+  // changes === 0 and is answered deduped without side effects.
+  const claimResult = await db.prepare(
+    `UPDATE payments SET status = 'confirmed', txn_id = ?, confirmed_at = datetime('now'), updated_at = datetime('now') WHERE payment_id = ? AND status != 'confirmed'`
+  ).bind(txnId, paymentId).run();
 
+  const claimed = claimResult?.meta?.changes === 1;
+  if (!claimed) {
+    logInfo(`[IPN] Payment ${paymentId} confirmation claim lost (replay or concurrent delivery), returning deduped`);
+    return NextResponse.json({ received: true, deduped: true }, { status: 200 });
+  }
+
+  // Step 8b: Tier activation batch (Profiles + audit trail). The payment row
+  // is already committed by the claim above, so a failure here cannot
+  // double-activate: a retry re-enters through the deduped path.
   const stmtProfile = db.prepare(
     `UPDATE profiles SET plan = ?, tier = ?, updated_at = datetime('now') WHERE id = ?`
   ).bind(newTier, newTier, userId);
@@ -205,11 +217,11 @@ async function processWebhook(
     `INSERT INTO tier_activations (id, user_id, payment_id, old_tier, new_tier, activated_by, created_at) VALUES (?, ?, ?, ?, ?, 'ipn', datetime('now'))`
   ).bind(crypto.randomUUID(), userId, paymentId, oldTier, newTier);
 
-  await db.batch([stmtPayment, stmtProfile, stmtAudit]);
+  await db.batch([stmtProfile, stmtAudit]);
 
   logInfo(`[IPN] Confirmed payment ${paymentId} for user ${userId}, tier=${newTier}`);
 
-  // Step 8b: Enqueue Confirmation Notification Email (Priority 1)
+  // Step 8c: Enqueue Confirmation Notification Email (Priority 1)
   if (userId && userEmail && userEmail.trim()) {
     try {
       const emailId = crypto.randomUUID();

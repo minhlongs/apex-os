@@ -110,7 +110,7 @@ describe('Exchange Keys Linking & OKX / KuCoin Webhook E2E Flow', () => {
             return { external_ids: '{}' } as unknown as T;
           },
           all: async <T>() => ({ results: [] as T[] }),
-          run: async () => ({ success: true }),
+          run: async () => ({ success: true, meta: { changes: 1 } }),
         }),
       }),
     };
@@ -134,7 +134,7 @@ describe('Exchange Keys Linking & OKX / KuCoin Webhook E2E Flow', () => {
         bind: (..._args: unknown[]) => ({
           first: async <T>() => null as T | null,
           all: async <T>() => ({ results: [] as T[] }),
-          run: async () => ({ success: true }),
+          run: async () => ({ success: true, meta: { changes: 1 } }),
         }),
       }),
     };
@@ -206,7 +206,7 @@ describe('Exchange Keys Linking & OKX / KuCoin Webhook E2E Flow', () => {
             return null as T | null;
           },
           all: async <T>() => ({ results: [] as T[] }),
-          run: async () => ({ success: true }),
+          run: async () => ({ success: true, meta: { changes: 1 } }),
         }),
       }),
     };
@@ -248,7 +248,7 @@ describe('Exchange Keys Linking & OKX / KuCoin Webhook E2E Flow', () => {
         bind: (..._args: unknown[]) => ({
           first: async <T>() => null as T | null,
           all: async <T>() => ({ results: [] as T[] }),
-          run: async () => ({ success: true }),
+          run: async () => ({ success: true, meta: { changes: 1 } }),
         }),
       }),
     };
@@ -322,7 +322,7 @@ describe('Exchange Keys Linking & OKX / KuCoin Webhook E2E Flow', () => {
             return null as T | null;
           },
           all: async <T>() => ({ results: [] as T[] }),
-          run: async () => ({ success: true }),
+          run: async () => ({ success: true, meta: { changes: 1 } }),
         }),
       }),
     };

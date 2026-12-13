@@ -66,14 +66,14 @@
  * ---------
  * - HMAC signature verification (required)
  * - Timestamp validation (5-minute window)
- * - Replay protection (KV-backed, 24h TTL)
+ * - Replay protection (durable D1 nonce claims, fail-closed; KV marker is best-effort)
  * - Structured error responses with error codes
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyKuCoinSignature, DEFAULT_TIMESTAMP_WINDOW_MS, getSignatureHeaderName, WebhookCrypto } from '@/lib/webhooks/crypto';
 import { parseKuCoinWebhook } from '@/lib/webhooks/parsers';
-import { isWebhookReplay, markWebhookProcessed, REPLAY_PROTECTION_TTL } from '@/lib/webhooks/replay-protection';
+import { claimWebhookNonce, releaseWebhookNonce, markWebhookProcessed, REPLAY_PROTECTION_TTL } from '@/lib/webhooks/replay-protection';
 import { invalidateAffiliateCache } from '@/lib/cache/cache-invalidation';
 import { track } from '@/lib/analytics-http';
 import { extractIpAddress } from '@/lib/ratelimit/middleware';
@@ -256,6 +256,10 @@ export async function POST(request: NextRequest): Promise<Response> {
     );
   }
 
+  // Set once the durable replay nonce is claimed, so a processing failure can
+  // release it and let the exchange's retry reprocess the trade.
+  let claimedNonceKey: string | null = null;
+
   try {
     // Read the raw bytes first: a Request body is a single-use stream, so reading
     // .json() before .text() consumes it and leaves HMAC verification over ''.
@@ -318,15 +322,19 @@ export async function POST(request: NextRequest): Promise<Response> {
       return strictKuCoinRes;
     }
 
-    // Replay protection
-    const isReplay = await isWebhookReplay('kucoin', trade.orderId, trade.symbol);
-    if (isReplay) {
+    // Durable replay gate (audit 261213-wave2): atomic D1 nonce claim,
+    // fail-closed when the claim cannot be proven. The KV marker written
+    // after processing remains a best-effort secondary signal only.
+    const nonceKey = `${trade.symbol}:${trade.orderId}`;
+    const nonceClaimed = await claimWebhookNonce(db, 'kucoin', nonceKey);
+    if (!nonceClaimed) {
       logWarn(`[KuCoin Webhook] Replay attack detected: order ${trade.orderId} for ${trade.symbol}`);
       return NextResponse.json(
         WebhookErrorResponses.potentialReplayAttack(requestId),
         { status: getHttpStatusCode(WebhookErrorCode.POTENTIAL_REPLAY_ATTACK) }
       );
     }
+    claimedNonceKey = nonceKey;
 
     // Find matching deal
     const deal = await findDeal(db, 'kucoin', trade.symbol);
@@ -410,6 +418,11 @@ export async function POST(request: NextRequest): Promise<Response> {
       { status: 200 }
     );
   } catch (error) {
+    // Release the durable nonce so the exchange's retry can reprocess a trade
+    // whose processing failed before (or during) the conversion write.
+    if (claimedNonceKey) {
+      await releaseWebhookNonce(db, 'kucoin', claimedNonceKey);
+    }
     logError('[KuCoin Webhook] Processing error:', error);
     return NextResponse.json(
       WebhookErrorResponses.processingError(error instanceof Error ? error.message : String(error), `req_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`),
@@ -427,7 +440,7 @@ export async function GET(): Promise<Response> {
     security: {
       signatureVerification: true,
       timestampValidation: { enabled: true, windowSeconds: DEFAULT_TIMESTAMP_WINDOW_MS / 1000 },
-      replayProtection: { enabled: true, ttlSeconds: REPLAY_PROTECTION_TTL },
+      replayProtection: { enabled: true, ttlSeconds: REPLAY_PROTECTION_TTL, method: 'd1-durable+kv-best-effort', failClosed: true },
     },
   });
 }

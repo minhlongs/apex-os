@@ -362,11 +362,15 @@ export class MockBillingDatabase {
       return 1;
     }
 
-    // UPDATE payments SET status = ... WHERE payment_id = ?
+    // UPDATE payments SET status = ... WHERE payment_id = ? [AND status != 'confirmed']
     if (upper.includes('UPDATE PAYMENTS')) {
       let paymentId = '';
       let newStatus: any = 'confirmed';
       let txnId: string | null = null;
+      // The durable idempotency claim (audit 261213-wave2) appends
+      // `AND status != 'confirmed'` to the confirmation UPDATE. Honor it so
+      // the mock reports changes=0 for a losing claim, exactly like SQLite.
+      const skipIfConfirmed = upper.includes("STATUS != 'CONFIRMED'");
 
       if (upper.includes("STATUS = 'CONFIRMED'")) {
         newStatus = 'confirmed';
@@ -379,6 +383,9 @@ export class MockBillingDatabase {
 
       const p = this.payments.get(paymentId);
       if (p) {
+        if (skipIfConfirmed && p.status === 'confirmed') {
+          return 0;
+        }
         p.status = newStatus;
         if (txnId) p.txn_id = txnId;
         if (newStatus === 'confirmed') p.confirmed_at = new Date().toISOString();

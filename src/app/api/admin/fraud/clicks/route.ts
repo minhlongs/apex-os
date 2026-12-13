@@ -13,12 +13,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDB } from '@/lib/db';
 import { parseReasons, ClickReviewStatus, FlaggedClickDetail } from '@/types/fraud';
 import { isIpBlocked } from '@/lib/fraud/ip-blocker';
-import { verifyAdminAccess } from '@/lib/fraud/audit-logger';
+import { requireAdminRole } from '@/lib/auth-guard';
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
-  const auth = await verifyAdminAccess(request);
-  if (auth.authorized === false) {
-    return auth.response;
+  const admin = await requireAdminRole(request);
+  if (!admin.authorized) {
+    return admin.response;
   }
 
   const { searchParams } = new URL(request.url);
